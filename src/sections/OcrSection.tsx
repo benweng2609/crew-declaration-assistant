@@ -1,0 +1,218 @@
+import { useCallback, useRef, useState } from 'react'
+import { Download, FileImage, Loader2, Plus, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react'
+import { toast } from 'sonner'
+import { FileDrop } from '@/components/FileDrop'
+import { CrewTable } from '@/components/CrewTable'
+import { StatusChip } from '@/components/StatusChip'
+import { Button } from '@/components/ui/button'
+import { parseMrz } from '@/lib/mrz'
+import { extractFields } from '@/lib/extract'
+import { addCrew, setCrew, useCrew } from '@/lib/store'
+import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember } from '@/lib/types'
+import { exportWorkbook } from '@/lib/excel'
+import { cn } from '@/lib/utils'
+
+interface QueueItem {
+  id: string
+  file: File
+  status: 'pending' | 'processing' | 'done' | 'error'
+  message: string
+}
+
+export function OcrSection() {
+  const crew = useCrew()
+  const [queue, setQueue] = useState<QueueItem[]>([])
+  const processingRef = useRef(false)
+
+  const patchQueue = (id: string, patch: Partial<QueueItem>) =>
+    setQueue((q) => q.map((it) => (it.id === id ? { ...it, ...patch } : it)))
+
+  const recognizeOne = async (item: QueueItem): Promise<CrewMember[]> => {
+    const { ocrFile } = await import('@/lib/ocr')
+    const pages = await ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
+    const members: CrewMember[] = []
+    for (const page of pages) {
+      const text = page.text
+      if (!text.trim()) continue
+
+      // 主文本 MRZ 校验位全对才直接采用；否则用机读区白名单二次识别的结果兜底
+      const mrzMain = parseMrz(text)
+      const mrz = mrzMain?.checksOk ? mrzMain : parseMrz(page.mrzText) ?? mrzMain
+      const ocrFields = extractFields(text)
+
+      const fields = emptyFields()
+      const fieldSources: CrewMember['fieldSources'] = {}
+      for (const k of FIELD_KEYS) {
+        if (mrz?.fields[k]) {
+          fields[k] = mrz.fields[k]!
+          fieldSources[k] = 'mrz'
+        } else if (ocrFields[k]) {
+          fields[k] = ocrFields[k]!
+          fieldSources[k] = 'ocr'
+        }
+      }
+
+      const meaningful = fields.name || fields.docNumber || fields.nameEn
+      if (!meaningful && members.length > 0) {
+        // 本页没有提取到关键信息（可能是证书背面/附加页），把空白字段补到上一条
+        const prev = members[members.length - 1]
+        for (const k of FIELD_KEYS) {
+          if (!prev.fields[k] && fields[k]) {
+            prev.fields[k] = fields[k]
+            prev.fieldSources[k] = fieldSources[k]
+          }
+        }
+        prev.confidence = calcConfidence(prev.fields)
+        continue
+      }
+
+      members.push(
+        createCrewMember({
+          fields,
+          fieldSources,
+          source: pages.length > 1 ? `${item.file.name} · 第${page.page}页` : item.file.name,
+          confidence: calcConfidence(fields),
+        }),
+      )
+    }
+    return members
+  }
+
+  const processQueue = useCallback(async (items: QueueItem[]) => {
+    if (processingRef.current) return
+    processingRef.current = true
+    for (const item of items) {
+      patchQueue(item.id, { status: 'processing', message: '排队中…' })
+      try {
+        const members = await recognizeOne(item)
+        if (members.length > 0) {
+          addCrew(members)
+          patchQueue(item.id, { status: 'done', message: `识别出 ${members.length} 条记录` })
+        } else {
+          patchQueue(item.id, { status: 'error', message: '未提取到有效信息，请检查图片清晰度' })
+        }
+      } catch (e) {
+        patchQueue(item.id, { status: 'error', message: e instanceof Error ? e.message : '识别失败' })
+      }
+    }
+    processingRef.current = false
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const onFiles = useCallback(
+    (files: File[]) => {
+      const valid = files.filter((f) => f.type.startsWith('image/') || /\.pdf$/i.test(f.name))
+      if (valid.length < files.length) toast.warning('已跳过不支持的文件（仅支持图片和 PDF）')
+      if (valid.length === 0) return
+      const items: QueueItem[] = valid.map((f) => ({
+        id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        file: f,
+        status: 'pending',
+        message: '等待识别',
+      }))
+      setQueue((q) => [...items, ...q])
+      void processQueue(items)
+    },
+    [processQueue],
+  )
+
+  const exportRecognition = () => {
+    const headers = ['序号', ...FIELD_KEYS.map((k) => FIELD_LABELS[k]), '来源文件']
+    const aoa: (string | number)[][] = [headers]
+    crew.forEach((m, i) => {
+      aoa.push([i + 1, ...FIELD_KEYS.map((k) => m.fields[k]), m.source])
+    })
+    const date = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    exportWorkbook([{ name: '证件识别清单', aoa }], `证件识别清单_${date}.xlsx`)
+    toast.success('识别清单已导出')
+  }
+
+  const busy = queue.some((q) => q.status === 'processing' || q.status === 'pending')
+
+  return (
+    <div className="space-y-6">
+      <header>
+        <p className="micro-label mb-1">01 · 证件识别</p>
+        <h2 className="text-2xl font-semibold tracking-tight">上传证件，自动提取船员信息</h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          支持海员证、护照、适任证书等图片（JPG/PNG）或 PDF，可批量多选；含机读区的证件优先按机读区解码。
+        </p>
+      </header>
+
+      <FileDrop
+        accept="image/*,.pdf"
+        onFiles={onFiles}
+        title="点击选择或拖入证件图片 / PDF"
+        hint="可多选批量识别 · 建议图片清晰、四角完整 · 首次使用需下载识别引擎（约 40MB）"
+      />
+
+      {queue.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="micro-label">识别队列</p>
+            <button
+              type="button"
+              onClick={() => setQueue((q) => q.filter((it) => it.status === 'processing' || it.status === 'pending'))}
+              className="text-xs text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline"
+            >
+              清除已完成
+            </button>
+          </div>
+          <ul className="space-y-1.5">
+            {queue.map((it) => (
+              <li
+                key={it.id}
+                className={cn(
+                  'flex items-center gap-3 rounded-md border bg-card px-3 py-2 text-sm',
+                  it.status === 'processing' && 'shimmer',
+                )}
+              >
+                {it.status === 'processing' || it.status === 'pending' ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                ) : (
+                  <FileImage className="h-4 w-4 text-muted-foreground" />
+                )}
+                <span className="min-w-0 flex-1 truncate font-medium">{it.file.name}</span>
+                <span className="hidden max-w-[320px] truncate text-xs text-muted-foreground md:block">{it.message}</span>
+                <StatusChip tone={it.status === 'done' ? 'success' : it.status === 'error' ? 'danger' : 'accent'}>
+                  {it.status === 'done' ? '完成' : it.status === 'error' ? '失败' : '识别中'}
+                </StatusChip>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {crew.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="micro-label mr-auto">识别结果 · 可直接点击单元格修正</p>
+            <Button variant="outline" size="sm" onClick={() => addCrew([createCrewMember({ source: '手工添加' })])}>
+              <Plus className="mr-1 h-3.5 w-3.5" /> 添加一行
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setCrew([])
+                toast.info('名单已清空')
+              }}
+            >
+              <Trash2 className="mr-1 h-3.5 w-3.5" /> 清空
+            </Button>
+            <Button size="sm" onClick={exportRecognition} disabled={busy}>
+              <Download className="mr-1 h-3.5 w-3.5" /> 导出识别清单 Excel
+            </Button>
+          </div>
+          <CrewTable crew={crew} editable />
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <ShieldCheck className="h-3.5 w-3.5 text-success" />
+            全部识别与解析均在本地浏览器完成，证件图片不会上传到任何服务器。
+            <RotateCcw className="ml-2 h-3 w-3" />
+            识别结果请逐条核对后再用于申报。
+          </p>
+        </div>
+      )}
+    </div>
+  )
+}
