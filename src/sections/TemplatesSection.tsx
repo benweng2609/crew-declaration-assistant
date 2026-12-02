@@ -196,6 +196,22 @@ export function TemplatesSection() {
         )}
       </div>
 
+      {/* 官方模板获取指引 */}
+      <div className="rounded-lg border bg-card p-4">
+        <p className="micro-label mb-2">如何获取官方模板（验证口岸格式）</p>
+        <ol className="list-decimal space-y-1.5 pl-5 text-sm text-muted-foreground">
+          <li>
+            登录对应口岸的单一窗口：中国国际贸易单一窗口（chinaport.gov.cn）标准版，或地方单一窗口（如上海、深圳、浙江等地方平台）。
+          </li>
+          <li>进入「船舶运输工具申报」→「进境（港）单证申报」→ 打开「船员清单」页签。</li>
+          <li>点击页面上的「导入」按钮，在弹出窗口中「下载模板」——这就是该口岸当前生效的官方格式。</li>
+          <li>回到本页，点「选择模板 Excel」上传刚下载的官方模板，系统自动识别表头并保存为自定义模板，之后申报直接选用。</li>
+        </ol>
+        <p className="mt-3 text-xs text-muted-foreground">
+          同一省份的口岸模板通常接近（如深圳与广州、泉州与厦门），但地方平台字段可能随政策微调；内置模板名标注「参照 ×× 版式」的为同省通用版式，正式申报前建议按上述步骤核对一次。
+        </p>
+      </div>
+
       <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
         <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
         内置模板为按常见版式整理的参考模板，各口岸单一窗口的导入格式可能随政策调整。正式申报前请下载样表与单窗实际导入页核对；不一致时上传官方模板覆盖使用。

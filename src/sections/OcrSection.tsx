@@ -7,7 +7,7 @@ import { StatusChip } from '@/components/StatusChip'
 import { Button } from '@/components/ui/button'
 import { parseMrz } from '@/lib/mrz'
 import { extractFields } from '@/lib/extract'
-import { addCrew, setCrew, useCrew } from '@/lib/store'
+import { addCrew, mergeCrew, setCrew, useCrew } from '@/lib/store'
 import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember } from '@/lib/types'
 import { exportWorkbook } from '@/lib/excel'
 import { cn } from '@/lib/utils'
@@ -81,21 +81,40 @@ export function OcrSection() {
   const processQueue = useCallback(async (items: QueueItem[]) => {
     if (processingRef.current) return
     processingRef.current = true
+    let totalAdded = 0
+    let totalMerged = 0
+    let totalFailed = 0
     for (const item of items) {
       patchQueue(item.id, { status: 'processing', message: '排队中…' })
       try {
         const members = await recognizeOne(item)
         if (members.length > 0) {
-          addCrew(members)
-          patchQueue(item.id, { status: 'done', message: `识别出 ${members.length} 条记录` })
+          const { added, merged } = mergeCrew(members)
+          totalAdded += added
+          totalMerged += merged
+          patchQueue(item.id, {
+            status: 'done',
+            message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}`,
+          })
         } else {
+          totalFailed++
           patchQueue(item.id, { status: 'error', message: '未提取到有效信息，请检查图片清晰度' })
         }
       } catch (e) {
+        totalFailed++
         patchQueue(item.id, { status: 'error', message: e instanceof Error ? e.message : '识别失败' })
       }
     }
     processingRef.current = false
+    if (items.length > 1) {
+      if (totalAdded + totalMerged > 0) {
+        toast.success(
+          `批量识别完成：新增 ${totalAdded} 人${totalMerged > 0 ? `，按人合并 ${totalMerged} 份证件` : ''}${totalFailed > 0 ? `，${totalFailed} 个文件失败` : ''}`,
+        )
+      } else {
+        toast.error(`${totalFailed} 个文件均未识别出有效信息`)
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -133,17 +152,18 @@ export function OcrSection() {
     <div className="space-y-6">
       <header>
         <p className="micro-label mb-1">01 · 证件识别</p>
-        <h2 className="text-2xl font-semibold tracking-tight">上传证件，自动提取船员信息</h2>
+        <h2 className="text-2xl font-semibold tracking-tight">批量上传证件，自动按人汇总</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          支持海员证、护照、适任证书等图片（JPG/PNG）或 PDF，可批量多选；含机读区的证件优先按机读区解码。
+          十几名船员的海员证、护照、适任证书（图片或 PDF）可一次性混合拖入；同一个人的多份证件自动合并为一行，
+          海员证优先作为主证件，其余证件自动补全职务、出生地等字段。
         </p>
       </header>
 
       <FileDrop
         accept="image/*,.pdf"
         onFiles={onFiles}
-        title="点击选择或拖入证件图片 / PDF"
-        hint="可多选批量识别 · 建议图片清晰、四角完整 · 首次使用需下载识别引擎（约 40MB）"
+        title="点击选择或拖入证件图片 / PDF，支持整批多选"
+        hint="同一船员的多个证件自动按人合并 · 建议图片清晰、四角完整 · 首次使用需下载识别引擎（约 40MB）"
       />
 
       {queue.length > 0 && (
