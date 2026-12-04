@@ -26,3 +26,6 @@ dist-ssr
 # Build cache
 *.tsbuildinfo
 .vite
+
+# Tesseract 语言包（本地测试缓存，勿提交）
+*.traineddata

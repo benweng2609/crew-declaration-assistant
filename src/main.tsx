@@ -20,6 +20,11 @@ import { BrowserRouter } from 'react-router'
 import './index.css'
 import App from './App.tsx'
 
+// 版本更新后浏览器仍缓存旧页面时，懒加载模块会 404：捕获后自动刷新获取新版本
+window.addEventListener('vite:preloadError', () => {
+  window.location.reload()
+})
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>

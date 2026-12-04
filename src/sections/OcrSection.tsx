@@ -28,8 +28,14 @@ export function OcrSection() {
     setQueue((q) => q.map((it) => (it.id === id ? { ...it, ...patch } : it)))
 
   const recognizeOne = async (item: QueueItem): Promise<CrewMember[]> => {
-    const { ocrFile } = await import('@/lib/ocr')
-    const pages = await ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
+    // 懒加载识别引擎；新版本部署后旧 chunk 可能 404，重试一次触发自动刷新
+    let ocrModule: typeof import('@/lib/ocr')
+    try {
+      ocrModule = await import('@/lib/ocr')
+    } catch {
+      ocrModule = await import('@/lib/ocr')
+    }
+    const pages = await ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
     const members: CrewMember[] = []
     for (const page of pages) {
       const text = page.text
@@ -102,7 +108,11 @@ export function OcrSection() {
         }
       } catch (e) {
         totalFailed++
-        patchQueue(item.id, { status: 'error', message: e instanceof Error ? e.message : '识别失败' })
+        const raw = e instanceof Error ? e.message : ''
+        patchQueue(item.id, {
+          status: 'error',
+          message: /dynamically imported|fetch/i.test(raw) ? '识别引擎加载失败，请刷新页面后重试' : raw || '识别失败',
+        })
       }
     }
     processingRef.current = false

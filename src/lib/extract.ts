@@ -14,6 +14,12 @@ interface Rule {
 
 const CN = '[\\u4e00-\\u9fff·]{2,6}'
 
+/** 日期字段：归一化后必须是合法 YYYY-MM-DD，否则视为识别噪声丢弃 */
+const asDate = (v: string): string => {
+  const n = normalizeDate(v)
+  return /^\d{4}-\d{2}-\d{2}$/.test(n) ? n : ''
+}
+
 const RULES: Rule[] = [
   {
     key: 'name',
@@ -41,7 +47,7 @@ const RULES: Rule[] = [
       /出生日期[:：\s]*([0-9年月日\-./\s]{6,14})/,
       /(?:Date of Birth|DOB)[:：\s]*([0-9A-Za-z\-./\s]{6,14})/i,
     ],
-    post: normalizeDate,
+    post: asDate,
   },
   {
     key: 'nationality',
@@ -50,7 +56,9 @@ const RULES: Rule[] = [
   },
   {
     key: 'docType',
-    patterns: [/(海员证|普通护照|公务护照|外交护照|护照|适任证书|培训合格证|健康证明)/],
+    patterns: [
+      /(台湾居民来往大陆通行证|台胞证|港澳居民来往内地通行证|回乡证|海员证|普通护照|公务护照|外交护照|护照|适任证书|培训合格证|健康证明)/,
+    ],
   },
   {
     key: 'docNumber',
@@ -73,7 +81,7 @@ const RULES: Rule[] = [
       /签发日期[:：\s]*([0-9年月日\-./\s]{6,14})/,
       /(?:Date of Issue|Issued on)[:：\s]*([0-9A-Za-z\-./\s]{6,14})/i,
     ],
-    post: normalizeDate,
+    post: asDate,
   },
   {
     key: 'expiryDate',
@@ -81,7 +89,7 @@ const RULES: Rule[] = [
       /有效期(?:至|限)[:：\s]*([0-9年月日\-./\s]{6,14})/,
       /(?:Date of Expiry|Valid until|Expiry)[:：\s]*([0-9A-Za-z\-./\s]{6,14})/i,
     ],
-    post: normalizeDate,
+    post: asDate,
   },
   {
     key: 'issuingAuthority',
@@ -111,7 +119,7 @@ function normalizeOcrText(text: string): string {
   let t = text
     .replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff·])/g, '')
     .replace(/(?<=[0-9年月日])[ \t]+(?=[0-9年月日])/g, '')
-  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \\t]*[:：])`, 'g'), '\n$1')
+  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \t]*[:：])`, 'g'), '\n$1')
   return t.replace(/[ \t]+/g, ' ')
 }
 
@@ -130,5 +138,54 @@ export function extractFields(text: string): Partial<Record<FieldKey, string>> {
       }
     }
   }
+  fixupTravelPermit(flat, out)
   return out
+}
+
+/**
+ * 台胞证 / 通行证版式修正（这类证件与护照版式差异大）：
+ * - 有效期印刷为「签发日 - 到期日」区间，直接取首日期会错，区间末日期才是有效期
+ * - 中文姓名没有「姓名」标签，位于拼音姓名（CHU, CHIA-SHYUNG）相邻行
+ * - 证件号码为 8 位数字，标签 OCR 识别率差
+ */
+function fixupTravelPermit(flat: string, out: Partial<Record<FieldKey, string>>) {
+  if (!/通行证|台胞证|回乡证/.test(flat)) return
+
+  // 日期区间 → 签发日期 + 有效期至
+  // OCR 常把分隔点读丢（"2024 09.04"）或被空格归一化粘连（"202409.04"），年月间分隔符允许缺失
+  const range = flat.match(
+    /(\d{4})[.\-/\s]?(\d{2})[.\-/](\d{2})\s*[-–—~至一]+\s*(\d{4})[.\-/\s]?(\d{2})[.\-/](\d{2})/,
+  )
+  if (range) {
+    if (!out.issueDate) out.issueDate = `${range[1]}-${range[2].padStart(2, '0')}-${range[3].padStart(2, '0')}`
+    out.expiryDate = `${range[4]}-${range[5].padStart(2, '0')}-${range[6].padStart(2, '0')}`
+  }
+
+  // 拼音姓名：CHU, CHIA-SHYUNG（OCR 可能把逗号读成句点、空格读成连字符）
+  const pinyinRe = /\b([A-Z]{2,15})[,.,，]\s*-?\s*([A-Z]{2,15}(?:-[A-Z]{2,15})+)\b/
+  if (!out.nameEn) {
+    const m = flat.match(pinyinRe)
+    if (m) out.nameEn = `${m[1]} ${m[2].replace(/-/g, ' ')}`
+  }
+
+  // 中文姓名：拼音行相邻的纯中文行（台胞证姓名无「姓名」标签，剔除标点再判断）
+  if (!out.name) {
+    const lines = flat.split('\n').map((l) => l.trim()).filter(Boolean)
+    const idx = lines.findIndex((l) => /[A-Z]{2,15}[,.,，]\s*-?\s*[A-Z]{2,}/.test(l))
+    if (idx >= 0) {
+      for (const l of [lines[idx - 1], lines[idx + 1]]) {
+        const pure = (l ?? '').replace(/[^\u4e00-\u9fff]/g, '')
+        if (pure.length >= 2 && pure.length <= 4 && !KNOWN_LABELS.some((k) => pure.includes(k))) {
+          out.name = pure
+          break
+        }
+      }
+    }
+  }
+
+  // 证件号码：8 位数字独立成行，优先取「证件号码」标签附近的
+  if (!out.docNumber) {
+    const m = flat.match(/证件号码[\s\S]{0,24}?(\d{8})\b/) ?? flat.match(/\b(\d{8})\b/)
+    if (m) out.docNumber = m[1]
+  }
 }

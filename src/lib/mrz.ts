@@ -30,9 +30,38 @@ function cleanMrzLine(line: string): string {
     .replace(/[|]/g, '<')
 }
 
+/** OCR 常见形近字符（机读区校验位不通过时逐个尝试替换） */
+const CONFUSABLES: Record<string, string[]> = {
+  O: ['0'], '0': ['O'], Q: ['0'], D: ['0'],
+  I: ['1'], L: ['1'], '1': ['I'],
+  S: ['5'], '5': ['S'],
+  B: ['8'], '8': ['B'],
+  Z: ['2'], '2': ['Z'],
+  G: ['6'], '6': ['G'],
+}
+
+/**
+ * 校验位自纠错：OCR 把 0 认成 O、把 1 认成 I 是机读区最常见错误。
+ * 每次替换一个形近字符，直到校验位通过；全部尝试失败返回 null。
+ */
+function fixByChecksum(segment: string, checkChar: string, digitsOnly: boolean): string | null {
+  const target = Number(checkChar)
+  if (Number.isNaN(target)) return null
+  if (mrzChecksum(segment) === target) return segment
+  for (let i = 0; i < segment.length; i++) {
+    for (const alt of CONFUSABLES[segment[i]] ?? []) {
+      if (digitsOnly && !/\d/.test(alt)) continue
+      const fixed = segment.slice(0, i) + alt + segment.slice(i + 1)
+      if (mrzChecksum(fixed) === target) return fixed
+    }
+  }
+  return null
+}
+
 /** 从 OCR 全文中寻找并解析 TD3 机读区（两行各 44 字符）。
  *  OCR 可能在 MRZ 行中混入误读字符（如中文模型把 '<' 认成汉字），
  *  这里先剔除非机读区字符再按长度筛选候选行。
+ *  遍历全部候选行对，优先返回校验位（含自纠错后）通过的结果。
  */
 export function parseMrz(text: string): MrzResult | null {
   const lines = text
@@ -41,12 +70,14 @@ export function parseMrz(text: string): MrzResult | null {
     .map((l) => l.replace(/[^A-Z0-9<]/g, ''))
     .filter((l) => l.length >= 28 && l.length <= 50)
 
+  let fallback: MrzResult | null = null
+
   for (let i = 0; i < lines.length - 1; i++) {
     const l1 = lines[i]
     const l2 = lines[i + 1]
     // 第一行以证件类型字母开头（P 普通护照 / S 或 PM 公务、海员证常见 PS/PM/PO）
     if (!/^[A-Z][A-Z<][A-Z]{3}/.test(l1)) continue
-    if (!/^[A-Z0-9<]{9}\d/.test(l2)) continue
+    if (!/^[A-Z0-9<]{9}[A-Z0-9]/.test(l2)) continue
 
     const pad = (s: string, n: number) => (s + '<'.repeat(n)).slice(0, n)
     const line1 = pad(l1, 44)
@@ -54,19 +85,14 @@ export function parseMrz(text: string): MrzResult | null {
 
     const docTypeRaw = line1.slice(0, 2).replace(/</g, '')
     const nameRaw = line1.slice(5, 44)
-    const docNumber = line2.slice(0, 9).replace(/</g, '')
-    const docNumberCheck = line2[9]
     const nationalityCode = line2.slice(10, 13).replace(/</g, '')
-    const birth = line2.slice(13, 19)
-    const birthCheck = line2[19]
     const sex = line2[20]
-    const expiry = line2.slice(21, 27)
-    const expiryCheck = line2[27]
 
-    const checksOk =
-      mrzChecksum(line2.slice(0, 9)) === Number(docNumberCheck) &&
-      mrzChecksum(birth) === Number(birthCheck) &&
-      mrzChecksum(expiry) === Number(expiryCheck)
+    // 校验位自纠错：证件号允许字母，出生日期 / 有效期只允许数字
+    const docNumberFixed = fixByChecksum(line2.slice(0, 9), line2[9], false)
+    const birthFixed = fixByChecksum(line2.slice(13, 19), line2[19], true)
+    const expiryFixed = fixByChecksum(line2.slice(21, 27), line2[27], true)
+    const checksOk = docNumberFixed !== null && birthFixed !== null && expiryFixed !== null
 
     // 姓名：SURNAME<<GIVEN<NAMES
     const [surname = '', given = ''] = nameRaw.split('<<')
@@ -76,14 +102,17 @@ export function parseMrz(text: string): MrzResult | null {
 
     const fields: Partial<Record<FieldKey, string>> = {
       nameEn,
-      docNumber,
-      birthDate: normalizeDate(birth),
-      expiryDate: normalizeDate(expiry),
+      docNumber: (docNumberFixed ?? line2.slice(0, 9)).replace(/</g, ''),
+      birthDate: normalizeDate(birthFixed ?? line2.slice(13, 19)),
+      expiryDate: normalizeDate(expiryFixed ?? line2.slice(21, 27)),
       gender: sex === 'M' ? '男' : sex === 'F' ? '女' : '',
       nationality: nationalityCode === 'CHN' ? '中国' : nationalityCode,
-      docType: docTypeRaw === 'PS' || docTypeRaw.startsWith('S') ? '海员证' : docTypeRaw.startsWith('P') ? '护照' : docTypeRaw,
+      // S 开头为海员证；P 开头（含 PS，如缅甸护照 Type PS）一律按护照处理
+      docType: docTypeRaw.startsWith('S') ? '海员证' : docTypeRaw.startsWith('P') ? '护照' : docTypeRaw,
     }
-    return { fields, checksOk }
+    const result: MrzResult = { fields, checksOk }
+    if (checksOk) return result
+    if (!fallback) fallback = result
   }
-  return null
+  return fallback
 }
