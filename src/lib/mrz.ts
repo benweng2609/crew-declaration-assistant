@@ -111,7 +111,8 @@ export function parseMrz(text: string): MrzResult | null {
       const nameEn = [surname.replace(/</g, ' ').trim(), given.replace(/</g, ' ').trim()]
         .filter(Boolean)
         .join(' ')
-      if (nameEn) fields.nameEn = nameEn
+      // 同一字符连续 5 次以上（如 LLLLLLL）是机读区污损导致的识别垃圾，丢弃让视读区 OCR 兜底
+      if (nameEn && !/(.)\1{4,}/.test(nameEn)) fields.nameEn = nameEn
       if (sex === 'M') fields.gender = '男'
       else if (sex === 'F') fields.gender = '女'
       if (nationalityCode) fields.nationality = nationalityCode === 'CHN' ? '中国' : nationalityCode

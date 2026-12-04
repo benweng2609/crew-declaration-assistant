@@ -45,7 +45,8 @@ export function OcrSection() {
     const members: CrewMember[] = []
     for (const page of pages) {
       const text = page.text
-      if (!text.trim()) continue
+      // fastPath 页 text 只有上半页字段区，机读区结果在 mrzText；两者皆空才跳过
+      if (!text.trim() && !page.mrzText.trim()) continue
 
       // 主文本 MRZ 校验位全对才直接采用；否则与机读区白名单二次识别结果按字段合并（二次识别优先）
       const mrzMain = parseMrz(text)
@@ -103,31 +104,35 @@ export function OcrSection() {
     let totalAdded = 0
     let totalMerged = 0
     let totalFailed = 0
-    for (const item of items) {
-      patchQueue(item.id, { status: 'processing', message: '排队中…' })
-      try {
-        const members = await recognizeOne(item)
-        if (members.length > 0) {
-          const { added, merged } = mergeCrew(members)
-          totalAdded += added
-          totalMerged += merged
-          patchQueue(item.id, {
-            status: 'done',
-            message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}`,
-          })
-        } else {
+    // 多文件并行：识别引擎池在 ocr 层限流（2~4 个 worker），这里全部同时启动
+    await Promise.all(
+      items.map(async (item) => {
+        patchQueue(item.id, { status: 'processing', message: '识别中…' })
+        try {
+          const members = await recognizeOne(item)
+          if (members.length > 0) {
+            const { added, merged } = mergeCrew(members)
+            totalAdded += added
+            totalMerged += merged
+            const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
+            patchQueue(item.id, {
+              status: 'done',
+              message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}${fastPages > 0 ? ` · ${fastPages} 人走 MRZ 快速通道` : ''}`,
+            })
+          } else {
+            totalFailed++
+            patchQueue(item.id, { status: 'error', message: '未提取到有效信息，请检查图片清晰度' })
+          }
+        } catch (e) {
           totalFailed++
-          patchQueue(item.id, { status: 'error', message: '未提取到有效信息，请检查图片清晰度' })
+          const raw = e instanceof Error ? e.message : ''
+          patchQueue(item.id, {
+            status: 'error',
+            message: /dynamically imported|fetch/i.test(raw) ? '识别引擎加载失败，请刷新页面后重试' : raw || '识别失败',
+          })
         }
-      } catch (e) {
-        totalFailed++
-        const raw = e instanceof Error ? e.message : ''
-        patchQueue(item.id, {
-          status: 'error',
-          message: /dynamically imported|fetch/i.test(raw) ? '识别引擎加载失败，请刷新页面后重试' : raw || '识别失败',
-        })
-      }
-    }
+      }),
+    )
     processingRef.current = false
     if (items.length > 1) {
       if (totalAdded + totalMerged > 0) {
