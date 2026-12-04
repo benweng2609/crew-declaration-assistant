@@ -10,6 +10,8 @@
 export interface PaddleLine {
   text: string
   confidence: number
+  /** 文本框坐标（原始图像像素） */
+  box?: { x: number; y: number; width: number; height: number }
 }
 
 export interface PaddleResult {
@@ -137,12 +139,12 @@ export function paddleRecognize(canvas: HTMLCanvasElement, onStatus?: (msg: stri
     const grouped = res as {
       text: string
       confidence: number
-      lines: { text: string; confidence: number }[][]
+      lines: { text: string; confidence: number; box?: { x: number; y: number; width: number; height: number } }[][]
     }
     return {
       text: grouped.text,
       confidence: grouped.confidence,
-      lines: grouped.lines.flat().map((l) => ({ text: l.text, confidence: l.confidence })),
+      lines: grouped.lines.flat().map((l) => ({ text: l.text, confidence: l.confidence, box: l.box })),
     }
   })
 }

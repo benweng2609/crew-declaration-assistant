@@ -117,7 +117,7 @@ const RULES: Rule[] = [
  * 1. 中文 OCR 常在字间插入空格（"证 件 号 码"、"1985 年 03 月"），消除行内空格（保留换行）
  * 2. 同一行排布的多个字段（"姓名：张三 性别：男"），在标签前补换行，防止值跨字段吞并
  */
-const KNOWN_LABELS = ['姓名', '持证人', '拼音', '英文姓名', '性别', '出生日期', '国籍', '证件类型', '证件号码', '证件号', '护照号码', '海员证号码', '证书编号', '职务', '拟任职务', '申请职务', '签发日期', '有效期至', '有效期', '签发机关', '签发机构', '出生地']
+const KNOWN_LABELS = ['姓名', '持证人', '拼音', '英文姓名', '性别', '出生日期', '国籍', '证件类型', '证件号码', '证件号', '护照号码', '海员证号码', '证书编号', '职务', '拟任职务', '申请职务', '签发日期', '有效期至', '有效期', '签发机关', '签发机构', '签发地点', '出生地']
 
 function normalizeOcrText(text: string): string {
   let t = text
@@ -127,7 +127,10 @@ function normalizeOcrText(text: string): string {
   return t.replace(/[ \t]+/g, ' ')
 }
 
-export function extractFields(text: string): Partial<Record<FieldKey, string>> {
+export function extractFields(
+  text: string,
+  lines?: { text: string; box?: { x: number; y: number; width: number; height: number } }[],
+): Partial<Record<FieldKey, string>> {
   const out: Partial<Record<FieldKey, string>> = {}
   const flat = normalizeOcrText(text)
   for (const rule of RULES) {
@@ -143,7 +146,123 @@ export function extractFields(text: string): Partial<Record<FieldKey, string>> {
     }
   }
   fixupTravelPermit(flat, out)
+  // 中国护照两栏版式：标签与值分行，纯文本正则会错取相邻字段的值（签发机关/出生地常错位），
+  // 有坐标数据时用空间对齐修正
+  if (lines?.some((l) => l.box)) {
+    const compact = flat.replace(/\s+/g, '')
+    if (/台胞证|通行证|回乡证/.test(compact)) fixupByLayout(lines, out, false)
+    else if (/护照/.test(compact)) fixupByLayout(lines, out, true)
+  }
   return out
+}
+
+/* ---------- 两栏版式（中国护照/台胞证）：按坐标空间对齐修正字段 ---------- */
+
+/** 全部中文标签（含护照独有的「签发地点」——它不是签发机关，必须区分开） */
+const ALL_CN_LABELS = [...KNOWN_LABELS, '签发地点', '持证人签名', '类型', '国家码']
+
+function isLabelLine(t: string): boolean {
+  const c = t.replace(/\s+/g, '')
+  if (ALL_CN_LABELS.some((k) => c.includes(k))) return true
+  // 英文标签：OCR 常丢空格、I/l 形近误读，压缩成纯大写字母后按前缀判断
+  const en = t.toUpperCase().replace(/[^A-Z]/g, '')
+  return /^(TYPE|COUNTRY|PASSPORT|NAME|SEX|NATIONAL|DATEOF|PLACEOF|AUTHOR|HOLDER|SIGNAT|SURNAME|GIVEN)/.test(en)
+}
+
+interface LayoutLine {
+  text: string
+  box?: { x: number; y: number; width: number; height: number }
+}
+
+/**
+ * 取标签对应的值所在的文本行：优先同一行标签右侧的剩余文字；否则取标签正下方
+ * （水平重叠、垂直最近）的第一个非标签行。模拟「标签在上、值在下」的固定版式。
+ */
+function valueLineBelow(lines: LayoutLine[], labelRe: RegExp): LayoutLine | null {
+  const withBox = lines.filter((l) => l.box) as (LayoutLine & { box: NonNullable<LayoutLine['box']> })[]
+  const label = withBox.find((l) => labelRe.test(l.text.replace(/\s+/g, '')))
+  if (!label) return null
+  // 同一行内标签后还有内容 → 是「标签 值」粘连行
+  const sameLine = label.text.replace(labelRe, '').replace(/^[：:\s]+/, '').trim()
+  if (sameLine && !isLabelLine(sameLine) && sameLine.length >= 2) return { text: sameLine, box: label.box }
+  const lb = label.box
+  const below = withBox
+    .filter((l) => {
+      if (l === label) return false
+      const b = l.box
+      if (b.y < lb.y + lb.height * 0.5) return false // 必须在标签下方
+      const overlap = Math.min(lb.x + lb.width, b.x + b.width) - Math.max(lb.x, b.x)
+      const xOk = overlap > 0.25 * Math.min(lb.width, b.width) || Math.abs(b.x - lb.x) < Math.max(lb.width, 40)
+      return xOk
+    })
+    .sort((a, b) => a.box.y - b.box.y)
+  for (const c of below) {
+    const t = c.text.trim()
+    if (!t) continue
+    if (isLabelLine(t)) continue // 跳过英文标签行和下一个字段的中文标签
+    // 紧贴中文标签下方的全大写行是英文标签（OCR 严重误读时 isLabelLine 会漏判，如 DATEOFISSUE→Daae0FlSSUE）
+    const letters = (t.match(/[A-Za-z]/g) || []).length
+    const digits = (t.match(/\d/g) || []).length
+    const nearBelow = c.box.y - (lb.y + lb.height) < lb.height * 1.6
+    if (nearBelow && letters >= 3 && letters > digits * 2 && !/[一-鿿]/.test(t)) continue
+    return c
+  }
+  return null
+}
+
+/** 两栏版式字段空间修正（中国护照全量字段；台胞证只修签发机关，其余字段有专属逻辑） */
+function fixupByLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, string>>, full: boolean) {
+  const take = (labelRe: RegExp): string => valueLineBelow(lines, labelRe)?.text.trim() ?? ''
+
+  // 签发机关：正则版常把「签发地点」标签本身或地点值抓进来，空间对齐最可靠
+  const auth = take(/签发机关|签发机构/)
+  if (auth && !isLabelLine(auth)) {
+    // 台胞证的机关与签发地点可能粘成一行（"中华人民共和国出入境管理局 L 福建"），截到管理局为止
+    const m = auth.match(/.*?(?:管理局|公安局|移民管理局)/)
+    out.issuingAuthority = (m ? m[0] : auth).trim()
+  }
+
+  if (!full) return
+
+  const birth = take(/出生日期/)
+  if (birth && asDate(birth)) out.birthDate = asDate(birth)
+  const issue = take(/签发日期/)
+  if (issue && asDate(issue)) out.issueDate = asDate(issue)
+  const expiry = take(/有效期至|有效期/)
+  if (expiry && asDate(expiry)) out.expiryDate = asDate(expiry)
+
+  const bp = take(/出生地/)
+  if (bp && !/\d/.test(bp) && !isLabelLine(bp)) out.birthPlace = bp
+
+  const gender = take(/性别/)
+  const gm = gender.match(/[男女MF]/)
+  if (gm) out.gender = gm[0] === 'M' ? '男' : gm[0] === 'F' ? '女' : gm[0]
+
+  const nat = take(/国籍/)
+  if (nat && !isLabelLine(nat)) {
+    const cn = nat.replace(/[^一-鿿]/g, '')
+    if (cn.length >= 2 && cn.length <= 6) out.nationality = cn
+  }
+
+  const doc = take(/护照号码|护照号/)
+  const dm = doc.toUpperCase().match(/[A-Z0-9]{7,12}/)
+  if (dm && /\d/.test(dm[0])) out.docNumber = dm[0]
+
+  // 姓名：标签下方首个纯中文行；再下一行纯拉丁字母的是拼音名
+  const nameLine = valueLineBelow(lines, /姓名/)
+  if (nameLine?.box) {
+    const pure = nameLine.text.replace(/[^一-鿿·]/g, '')
+    if (pure.length >= 2 && pure.length <= 6 && !isLabelLine(nameLine.text)) out.name = pure
+    if (!out.nameEn) {
+      const nb = nameLine.box
+      const latin = lines
+        .filter((l) => l.box && l.box.y > nb.y + nb.height * 0.5 && Math.abs(l.box.x - nb.x) < 60)
+        .sort((a, b) => a.box!.y - b.box!.y)
+        .map((l) => l.text.trim())
+        .find((t) => /^[A-Z][A-Z\s]{2,30}$/.test(t) && !isLabelLine(t))
+      if (latin) out.nameEn = latin.replace(/\s+/g, ' ')
+    }
+  }
 }
 
 /**

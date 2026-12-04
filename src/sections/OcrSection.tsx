@@ -51,7 +51,7 @@ export function OcrSection() {
       const mrzMain = parseMrz(text)
       const mrzAlt = mrzMain?.checksOk ? null : parseMrz(page.mrzText)
       const mrzFields: Partial<Record<FieldKey, string>> = { ...mrzMain?.fields, ...mrzAlt?.fields }
-      const ocrFields = extractFields(text)
+      const ocrFields = extractFields(text, page.lines)
 
       const fields = emptyFields()
       const fieldSources: CrewMember['fieldSources'] = {}
