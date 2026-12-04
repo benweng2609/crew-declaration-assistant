@@ -187,5 +187,7 @@ export async function ocrFile(file: File, onStatus?: (msg: string) => void): Pro
   return ocrImageFile(file)
 }
 
-// 调试钩子：控制台/自动化可直接调用 window.__ocrFile(file) 查看逐页原始识别文本
+// 调试钩子：控制台/自动化可直接调用 window.__ocrFile(file) 查看逐页原始识别文本、window.__extract 查看字段抽取
 ;(window as unknown as { __ocrFile?: typeof ocrFile }).__ocrFile = ocrFile
+import { extractFields } from './extract'
+;(window as unknown as { __extract?: typeof extractFields }).__extract = extractFields

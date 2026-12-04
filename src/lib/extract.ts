@@ -14,10 +14,14 @@ interface Rule {
 
 const CN = '[\\u4e00-\\u9fff·]{2,6}'
 
-/** 日期字段：归一化后必须是合法 YYYY-MM-DD，否则视为识别噪声丢弃 */
+/** 日期字段：归一化后必须是合法 YYYY-MM-DD（月/日范围校验，防止 "2024-14-03" 这类错位），否则视为识别噪声丢弃 */
 const asDate = (v: string): string => {
   const n = normalizeDate(v)
-  return /^\d{4}-\d{2}-\d{2}$/.test(n) ? n : ''
+  const m = n.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return ''
+  const mo = Number(m[2])
+  const d = Number(m[3])
+  return mo >= 1 && mo <= 12 && d >= 1 && d <= 31 ? n : ''
 }
 
 const RULES: Rule[] = [
@@ -132,6 +136,9 @@ function normalizeOcrText(text: string): string {
   return t.replace(/[ \t]+/g, ' ')
 }
 
+// 调试钩子：逐层排查版式修正
+;(window as unknown as { __dbg?: unknown }).__dbg = { valueLineBelow, isLabelLine, asDate }
+
 export function extractFields(
   text: string,
   lines?: { text: string; box?: { x: number; y: number; width: number; height: number } }[],
@@ -157,6 +164,7 @@ export function extractFields(
     const compact = flat.replace(/\s+/g, '')
     if (/台胞证|通行证|回乡证/.test(compact)) fixupByLayout(lines, out, false)
     else if (/护照|海员证|SEAFARER/i.test(compact)) fixupByLayout(lines, out, true)
+    else if (/PASPOR|PASSPORT/i.test(compact)) fixupForeignLayout(lines, out)
   }
   return out
 }
@@ -173,7 +181,9 @@ function isLabelLine(t: string): boolean {
   if (/^[一-鿿·]{2,7}$/.test(c) && ALL_CN_LABELS.some((k) => k.startsWith(c))) return true
   // 英文标签：OCR 常丢空格、I/l 形近误读，压缩成纯大写字母后按前缀判断
   const en = t.toUpperCase().replace(/[^A-Z]/g, '')
-  return /^(TYPE|COUNTRY|PASSPORT|NAME|SEX|NATIO|DATE|PLACE|AUTHO|HOLDER|SIGNAT|SURNAME|GIVEN|BEARER)/.test(en)
+  if (/^(TYPE|COUNTRY|PASSPORT|NAME|SEX|NATIO|DATE|PLACE|AUTHO|HOLDER|SIGNAT|SURNAME|GIVEN|BEARER|KELAMIN|XELAMIN|TGL|TEMPAT|NAMA|KEWARGA|KANTOR|NGAY|GIOI|SSUNG|SSIING|ISSU|PASPOR)/.test(en)) return true
+  // 强标签词（机关/办公室类），前缀被读烂时也认（"SSUNNGOFFICE"）
+  return /(OFFICE|OFFLCE|OFFIC|AUTHORITY|MENGELUAR|KANTOR|BERLAKU)/.test(en)
 }
 
 interface LayoutLine {
@@ -186,13 +196,18 @@ interface LayoutLine {
  * （水平重叠、垂直最近）的第一个非标签行。模拟「标签在上、值在下」的固定版式。
  * 中文标签可能被 OCR 读烂（"月 0 Date of ssue"），此时用英文标签 enRe 兜底定位。
  */
-function valueLineBelow(lines: LayoutLine[], labelRe: RegExp, opts: { enRe?: RegExp; allowSameLine?: boolean } = {}): LayoutLine | null {
-  const { enRe, allowSameLine = true } = opts
+function valueLineBelow(
+  lines: LayoutLine[],
+  labelRe: RegExp,
+  opts: { enRe?: RegExp; allowSameLine?: boolean; skipCaps?: boolean; valueRe?: RegExp } = {},
+): LayoutLine | null {
+  const { enRe, allowSameLine = true, skipCaps = true, valueRe } = opts
   const withBox = lines.filter((l) => l.box) as (LayoutLine & { box: NonNullable<LayoutLine['box']> })[]
   const compactOf = (s: string) => s.replace(/\s+/g, '')
   const label =
-    withBox.find((l) => labelRe.test(compactOf(l.text))) ??
-    (enRe ? withBox.find((l) => enRe.test(l.text.toUpperCase())) : undefined)
+    // 空文本行不参与标签匹配（/$^/ 这类"永不匹配"正则对空串反而成立，会误锚定到空行）
+    withBox.find((l) => l.text.trim() !== '' && labelRe.test(compactOf(l.text))) ??
+    (enRe ? withBox.find((l) => l.text.trim() !== '' && enRe.test(l.text.toUpperCase())) : undefined)
   if (!label) return null
   // 同一行内标签后还有内容 → 是「标签 值」粘连行（在压缩文本上剥标签，OCR 插入的空格不影响）
   if (allowSameLine) {
@@ -208,19 +223,30 @@ function valueLineBelow(lines: LayoutLine[], labelRe: RegExp, opts: { enRe?: Reg
       const b = l.box
       if (b.y < lb.y + lb.height * 0.5) return false // 必须在标签下方
       const overlap = Math.min(lb.x + lb.width, b.x + b.width) - Math.max(lb.x, b.x)
-      const xOk = overlap > 0.25 * Math.min(lb.width, b.width) || Math.abs(b.x - lb.x) < Math.max(lb.width, 40)
+      const xOk = overlap > 0.25 * Math.min(lb.width, b.width) || Math.abs(b.x - lb.x) < Math.max(lb.width * 1.6, 60)
       return xOk
     })
-    .sort((a, b) => a.box.y - b.box.y)
+    .sort((a, b) => {
+      // 与标签真实同列（水平重叠）的候选优先；左栏签名等干扰行只在同列无候选时才兜底
+      const ov = (x: NonNullable<LayoutLine['box']>) =>
+        Math.min(lb.x + lb.width, x.x + x.width) - Math.max(lb.x, x.x) > 0.25 * Math.min(lb.width, x.width)
+      const d = Number(ov(b.box)) - Number(ov(a.box))
+      return d !== 0 ? d : a.box.y - b.box.y
+    })
   for (const c of below) {
     const t = c.text.trim()
     if (!t) continue
     if (isLabelLine(t)) continue // 跳过英文标签行和下一个字段的中文标签
-    // 紧贴中文标签下方的全大写行是英文标签（OCR 严重误读时 isLabelLine 会漏判，如 DATEOFISSUE→Daae0FlSSUE）
-    const letters = (t.match(/[A-Za-z]/g) || []).length
-    const digits = (t.match(/\d/g) || []).length
-    const nearBelow = c.box.y - (lb.y + lb.height) < lb.height * 1.6
-    if (nearBelow && letters >= 3 && letters > digits * 2 && !/[一-鿿]/.test(t)) continue
+    // 紧贴中文标签下方的全大写行是英文标签（OCR 严重误读时 isLabelLine 会漏判，如 DATEOFISSUE→Daae0FlSSUE）；
+    // 外国证件的值本身就是全大写拉丁文（PEMALANG），此时 skipCaps=false 不能跳
+    if (skipCaps) {
+      const letters = (t.match(/[A-Za-z]/g) || []).length
+      const digits = (t.match(/\d/g) || []).length
+      const nearBelow = c.box.y - (lb.y + lb.height) < lb.height * 1.6
+      if (nearBelow && letters >= 3 && letters > digits * 2 && !/[一-鿿]/.test(t)) continue
+    }
+    // 值形状约束（如日期字段）：标签被劈成两行时，残片（"OFIS"）会被跳过，继续向下找真正的值
+    if (valueRe && !valueRe.test(t)) continue
     return c
   }
   return null
@@ -312,6 +338,44 @@ function fixupByLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, string
         break
       }
     }
+  }
+}
+
+/**
+ * 外国护照（印尼/越南/缅甸等）版式修正：标签为本国语+英语双语且 OCR 误读率高，
+ * 用放宽的英文/印尼文/越南文锚点定位，取标签正下方的值。
+ * 原则：只补空字段——机读区与通用正则已取到的值不覆盖。
+ */
+function fixupForeignLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, string>>) {
+  // 外国护照的值多为全大写拉丁文（PEMALANG），关掉「全大写=英文标签」的跳过规则
+  const below = (enRe: RegExp, valueRe?: RegExp): string =>
+    valueLineBelow(lines, /(?!)/, { enRe, allowSameLine: false, skipCaps: false, valueRe })?.text.trim() ?? ''
+  // 日期值形状：23JAN2024 / 16 JUN 2023 / 14/03/2024 / 2024-09-04
+  const DATE_VALUE = /(\d{1,2}\s*[.\-/]?\s*[A-Z0-9]{2,4}\s*[.\-/]?\s*\d{2,4}|\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{4}[.\-\/]\d{1,2}[.\-\/]\d{1,2})/i
+
+  if (!out.issueDate) {
+    const v = below(/^(?!.*(PLACE|TEMPAT|NOI)).*((SSUE|ISSLE|ISSE|ISUE|SSLE)\b|PENGEL|NGAY ?CAP)/i, DATE_VALUE)
+    if (v && asDate(v)) out.issueDate = asDate(v)
+  }
+  if (!out.expiryDate) {
+    const v = below(/EXP|EXHI|AXPI|BERAKU|HET ?HAN|VALID/i, DATE_VALUE)
+    if (v && asDate(v)) out.expiryDate = asDate(v)
+  }
+  if (!out.birthDate) {
+    const v = below(/^(?!.*(PLACE|TEMPAT|NOI)).*(BIRTH|BIRH|BIRFH|LAHIR|SINH)/i, DATE_VALUE)
+    if (v && asDate(v)) out.birthDate = asDate(v)
+  }
+  // 地名/机关值形状：纯拉丁词（PEMALANG、CUC QUAN LY...）；性别值（L/M、P/F）、机读区行、注册号都不符合
+  const LATIN_VALUE = /^(?![LMFP]\s*[\/|]?\s*[LMFP]?$)[A-Za-z][A-Za-z\s.'-]{2,40}$/
+
+  if (!out.birthPlace) {
+    const v = below(/PLACE ?OF ?B|PIACE|TEMPAT ?LAH|EMPAT ?CAH|NOI ?SINH/i, LATIN_VALUE)
+    const t = v.replace(/[/|].*$/, '').trim()
+    if (t && !/\d/.test(t) && !isLabelLine(t)) out.birthPlace = t
+  }
+  if (!out.issuingAuthority) {
+    const v = below(/MENGELUARK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH/i, LATIN_VALUE)
+    if (v && !/\d/.test(v) && !isLabelLine(v)) out.issuingAuthority = v.trim()
   }
 }
 

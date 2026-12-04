@@ -7,6 +7,26 @@ export interface MrzResult {
   checksOk: boolean
 }
 
+/** 机读区三字国籍码 → 中文国名（船员常见来源国） */
+const COUNTRY_NAMES: Record<string, string> = {
+  CHN: '中国',
+  IDN: '印度尼西亚',
+  VNM: '越南',
+  PHL: '菲律宾',
+  MMR: '缅甸',
+  THA: '泰国',
+  MYS: '马来西亚',
+  BGD: '孟加拉国',
+  IND: '印度',
+  PAK: '巴基斯坦',
+  LKA: '斯里兰卡',
+  KOR: '韩国',
+  JPN: '日本',
+  TWN: '中国台湾',
+  HKG: '中国香港',
+  MAC: '中国澳门',
+}
+
 function mrzChecksum(s: string): number {
   const weights = [7, 3, 1]
   let sum = 0
@@ -116,7 +136,7 @@ export function parseMrz(text: string): MrzResult | null {
       if (nameEn && !/(.)\1{4,}/.test(nameEn) && !/\d/.test(nameEn)) fields.nameEn = nameEn
       if (sex === 'M') fields.gender = '男'
       else if (sex === 'F') fields.gender = '女'
-      if (nationalityCode) fields.nationality = nationalityCode === 'CHN' ? '中国' : nationalityCode
+      if (nationalityCode) fields.nationality = COUNTRY_NAMES[nationalityCode] ?? nationalityCode
       // S 开头为海员证；P 开头（含 PS，如缅甸护照 Type PS）一律按护照处理
       fields.docType = docTypeRaw.startsWith('S') ? '海员证' : docTypeRaw.startsWith('P') ? '护照' : docTypeRaw
     }

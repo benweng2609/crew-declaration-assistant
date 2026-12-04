@@ -105,8 +105,14 @@ export function normalizeDate(raw: string): string {
       return `${y}-${months[cands[0]]}-${m[1].padStart(2, '0')}`
     }
   }
+  // DD/MM/YYYY 或 MM/DD/YYYY：一方 >12 可唯一确定；都 ≤12 时按国际航海文件惯例取 DD/MM
   m = s.match(/(\d{1,2})\s*[-/]\s*(\d{1,2})\s*[-/]\s*(\d{4})/)
-  if (m) return `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`
+  if (m) {
+    const a = Number(m[1])
+    const b = Number(m[2])
+    const [day, mon] = a > 12 ? [a, b] : b > 12 ? [b, a] : [a, b]
+    return `${m[3]}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+  }
   return s
 }
 
