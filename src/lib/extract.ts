@@ -123,7 +123,7 @@ function normalizeOcrText(text: string): string {
   let t = text
     .replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff·])/g, '')
     .replace(/(?<=[0-9年月日])[ \t]+(?=[0-9年月日])/g, '')
-  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \\t]*[:：])`, 'g'), '\n$1')
+  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \t]*[:：])`, 'g'), '\n$1')
   return t.replace(/[ \t]+/g, ' ')
 }
 
@@ -198,6 +198,19 @@ function fixupTravelPermit(flat: string, out: Partial<Record<FieldKey, string>>)
         }
       }
     }
+  }
+
+  // 出生日期：证件上唯一一个 19xx 开头的日期（签发/有效期都是 20xx）
+  if (!out.birthDate) {
+    const bm = flat.match(/\b(19\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})\b/)
+    if (bm) out.birthDate = `${bm[1]}-${bm[2].padStart(2, '0')}-${bm[3].padStart(2, '0')}`
+  }
+
+  // 性别：「性别」标签常被读丢，但性别总是和出生日期印在同一行
+  if (!out.gender) {
+    const gLine = flat.split('\n').find((l) => /(19|20)\d{2}/.test(l) && /[男女]/.test(l))
+    const gm = gLine?.match(/(男|女)/)
+    if (gm) out.gender = gm[1]
   }
 
   // 证件号码：8 位数字独立成行，优先取「证件号码」标签附近的；OCR 多读一两位（常把签发次数粘连进来）成 9-10 位时取前 8 位（台胞证号固定 8 位）

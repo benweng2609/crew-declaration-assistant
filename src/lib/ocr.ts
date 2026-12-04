@@ -1,4 +1,4 @@
-import { createWorker, type Worker } from 'tesseract.js'
+import { createWorker, PSM, type Worker } from 'tesseract.js'
 import * as pdfjs from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { parseMrz } from './mrz'
@@ -79,6 +79,8 @@ export interface OcrPageResult {
   mrzText: string
   /** MRZ 快速通道：机读区校验位全过，跳过了整页识别 */
   fastPath: boolean
+  /** 台胞证等证件的中文姓名锚点补识别结果（整页识别读不出姓名区时兜底） */
+  cnNameHint?: string
 }
 
 const MRZ_WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<'
@@ -106,11 +108,6 @@ async function ocrMrzZone(worker: Worker, canvas: HTMLCanvasElement): Promise<st
 
 export type OcrInput = File
 
-async function ocrCanvas(worker: Worker, canvas: HTMLCanvasElement): Promise<string> {
-  const res = await worker.recognize(canvas)
-  return res.data.text
-}
-
 /** 文字内容密度：用于判断版面分析是否失败（只识别出几根竖线说明被边框/底纹干扰） */
 function wordCharCount(t: string): number {
   const m = t.match(/[一-鿿A-Za-z0-9]/g)
@@ -127,16 +124,147 @@ function trimCanvas(canvas: HTMLCanvasElement, trim: number): HTMLCanvasElement 
   return cropCanvas(canvas, mx, my, w, h)
 }
 
-/** 整页识别（含版面失败时的内缩重试），在中英混合引擎上跑 */
-async function ocrFullPage(worker: Worker, prepared: HTMLCanvasElement): Promise<string> {
-  let bestText = await ocrCanvas(worker, prepared)
+/** 整页识别（含版面失败时的内缩重试），在中英混合引擎上跑；返回最优一遍的词框及其相对整页的偏移 */
+async function ocrFullPage(
+  worker: Worker,
+  prepared: HTMLCanvasElement,
+): Promise<{ text: string; words: OcrWord[]; offsetX: number; offsetY: number }> {
+  const passes: { canvas: HTMLCanvasElement; offX: number; offY: number }[] = [{ canvas: prepared, offX: 0, offY: 0 }]
   for (const trim of [0.04, 0.08]) {
-    if (wordCharCount(bestText) >= 30) break
-    const trimmed = trimCanvas(prepared, trim)
-    const t = await ocrCanvas(worker, trimmed)
-    if (wordCharCount(t) > wordCharCount(bestText)) bestText = t
+    const mx = Math.round(prepared.width * trim)
+    const my = Math.round(prepared.height * trim)
+    if (prepared.width - mx * 2 >= 200 && prepared.height - my * 2 >= 200) {
+      passes.push({ canvas: trimCanvas(prepared, trim), offX: mx, offY: my })
+    }
   }
-  return bestText
+  let best: { text: string; words: OcrWord[]; offX: number; offY: number } | null = null
+  for (const p of passes) {
+    const res = await worker.recognize(p.canvas, {}, { blocks: true })
+    const text = res.data.text
+    if (!best || wordCharCount(text) > wordCharCount(best.text)) {
+      best = { text, words: toWords(res.data), offX: p.offX, offY: p.offY }
+    }
+    if (best && wordCharCount(best.text) >= 30) break
+  }
+  return { text: best?.text ?? '', words: best?.words ?? [], offsetX: best?.offX ?? 0, offsetY: best?.offY ?? 0 }
+}
+
+interface OcrWord {
+  text: string
+  bbox: { x0: number; y0: number; x1: number; y1: number }
+}
+
+/** 从 tesseract 结果的 blocks 层级摊平出词框（需 recognize 时传 output.blocks=true） */
+function toWords(data: { blocks?: unknown }): OcrWord[] {
+  const blocks = (data.blocks ?? []) as {
+    paragraphs?: { lines?: { words?: { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } }[] }[] }[]
+  }[]
+  return blocks
+    .flatMap((b) => (b.paragraphs ?? []).flatMap((p) => (p.lines ?? []).flatMap((l) => l.words ?? [])))
+    .filter((w) => w && w.text && w.bbox)
+    .map((w) => ({ text: w.text, bbox: { x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 } }))
+}
+
+/** 姓名候选词黑名单：证件版面上的印刷词不能当姓名 */
+const NAME_BLACKLIST = /台湾|居民|来往|大陆|通行|中华|人民|共和|签发|机关|出生|日期|性别|号码|证件|管理|出入|姓名|国家|次数/
+
+/**
+ * 台胞证中文姓名锚点识别：整页 OCR 常把姓名区大字读成乱码，
+ * 但拼音行（CHU, CHIA-SHYUNG）几乎总能读出——用拼音行的词框定位，裁其上方区域单独再识别。
+ */
+async function ocrCnNameAbovePinyin(
+  prepared: HTMLCanvasElement,
+  words: OcrWord[],
+  debugPage = 0,
+  offX = 0,
+  offY = 0,
+): Promise<string> {
+  const dbg = (info: Record<string, unknown>) => {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as { __nameDebug?: Record<number, unknown> }
+      w.__nameDebug = { ...(w.__nameDebug ?? {}), [debugPage]: info }
+    }
+  }
+  // 找拼音行：优先带「姓, 名」签名（CHU, CHIA-SHYUNG）的水平带；否则取最上方含 ≥2 个大写拉丁词的带
+  const latin = words.filter((w) => /^[A-Z][A-Z\-,.]{2,}$/.test(w.text))
+  const bands: OcrWord[][] = []
+  for (const w of latin) {
+    const cy = (w.bbox.y0 + w.bbox.y1) / 2
+    if (bands.some((band) => Math.abs((band[0].bbox.y0 + band[0].bbox.y1) / 2 - cy) < 14)) continue
+    const band = latin.filter((o) => Math.abs((o.bbox.y0 + o.bbox.y1) / 2 - cy) < 14)
+    if (band.length >= 2) bands.push(band)
+  }
+  const hasPinyinSignature = (band: OcrWord[]) => {
+    const sorted = [...band].sort((a, b) => a.bbox.x0 - b.bbox.x0)
+    return sorted.some((w, i) => i < sorted.length - 1 && /,$/.test(w.text) && /^[A-Z][A-Z\-]{2,}$/.test(sorted[i + 1].text))
+  }
+  const line = bands.find(hasPinyinSignature) ?? bands.sort((a, b) => a[0].bbox.y0 - b[0].bbox.y0)[0] ?? []
+  if (line.length === 0) {
+    dbg({ fail: 'no-pinyin-line', words: words.length, latin: latin.slice(0, 8).map((w) => w.text) })
+    return ''
+  }
+  const x0 = Math.min(...line.map((w) => w.bbox.x0)) + offX
+  const x1 = Math.max(...line.map((w) => w.bbox.x1)) + offX
+  const y0 = Math.min(...line.map((w) => w.bbox.y0)) + offY
+  const lineH = Math.max(...line.map((w) => w.bbox.y1)) - Math.min(...line.map((w) => w.bbox.y0))
+  // 中文姓名在拼音行上方约 1 行高处，字符更宽，左右各留余量
+  const cx0 = Math.max(0, x0 - 24)
+  const cx1 = Math.min(prepared.width, Math.max(x1 + 24, x0 + 320))
+  const cy1 = Math.max(0, Math.round(y0 - lineH * 0.25))
+  const cy0 = Math.max(0, Math.round(y0 - lineH * 2.6))
+  if (cy1 - cy0 < 24) {
+    dbg({ fail: 'crop-too-small', lineY0: y0, lineH })
+    return ''
+  }
+  const crop = cropCanvas(prepared, cx0, cy0, cx1 - cx0, cy1 - cy0)
+  // 防伪底纹干扰：二值化版本（深色笔画保留，浅色底纹抹掉）作为备选输入
+  const binarized = (() => {
+    const c = document.createElement('canvas')
+    c.width = crop.width
+    c.height = crop.height
+    const ctx = c.getContext('2d')!
+    ctx.drawImage(crop, 0, 0)
+    const img = ctx.getImageData(0, 0, c.width, c.height)
+    const d = img.data
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114
+      const v = lum < 150 ? 0 : 255
+      d[i] = d[i + 1] = d[i + 2] = v
+    }
+    ctx.putImageData(img, 0, 0)
+    return c
+  })()
+  // 原始/二值化 × 整块/单行 四种组合依次尝试，取第一个有效候选
+  const tryMode = async (img: HTMLCanvasElement, psm: PSM): Promise<{ candidate: string; raw: string }> => {
+    const text = await runOn(fullPool, async (w) => {
+      await w.setParameters({ tessedit_pageseg_mode: psm })
+      try {
+        const r = await w.recognize(img)
+        return r.data.text
+      } finally {
+        await w.setParameters({ tessedit_pageseg_mode: PSM.AUTO })
+      }
+    })
+    const candidates = text.replace(/\s+/g, '').match(/[一-鿿·]{2,6}/g) ?? []
+    return { candidate: candidates.find((c) => !NAME_BLACKLIST.test(c)) ?? '', raw: text.slice(0, 60) }
+  }
+  const attempts: [HTMLCanvasElement, PSM][] = [
+    [crop, PSM.SINGLE_BLOCK],
+    [binarized, PSM.SINGLE_BLOCK],
+    [crop, PSM.SINGLE_LINE],
+    [binarized, PSM.SINGLE_LINE],
+  ]
+  const raws: string[] = []
+  for (const [img, psm] of attempts) {
+    const r = await tryMode(img, psm)
+    raws.push(r.raw)
+    if (r.candidate) {
+      dbg({ found: r.candidate, raws, crop: [cx0, cy0, cx1 - cx0, cy1 - cy0] })
+      return r.candidate
+    }
+  }
+  dbg({ found: '', raws, crop: [cx0, cy0, cx1 - cx0, cy1 - cy0] })
+  return ''
 }
 
 async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<OcrPageResult> {
@@ -166,15 +294,32 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
   if (zoneMrz?.checksOk) {
     const topH = Math.round(prepared.height * 0.55)
     const top = cropCanvas(prepared, 0, 0, prepared.width, topH)
-    const topText = await runOn(fullPool, (w) => ocrCanvas(w, top))
-    return { page, text: topText, mrzText: bestZone, fastPath: true }
+    const topRes = await runOn(fullPool, async (w) => {
+      const r = await w.recognize(top, {}, { blocks: true })
+      return { text: r.data.text, words: toWords(r.data) }
+    })
+    // 中国证件（护照/海员证）：中文姓名大字容易读丢，用拼音行锚点补识别兜底
+    let cnNameHint = ''
+    if ((zoneMrz.fields.nationality ?? '') === '中国' || /姓名|护照|海员/.test(topRes.text)) {
+      cnNameHint = await ocrCnNameAbovePinyin(prepared, topRes.words)
+    }
+    return { page, text: topRes.text, mrzText: bestZone, fastPath: true, cnNameHint }
   }
 
   // 无 MRZ（适任证书等）或机读区校验失败 → 整页识别
-  const bestText = await runOn(fullPool, (w) => ocrFullPage(w, prepared))
+  const full = await runOn(fullPool, (w) => ocrFullPage(w, prepared))
+  const bestText = full.text
   // 整页文本里若已有校验通过的 MRZ，直接复用；否则用底部区域的识别结果
   const mrzText = parseMrz(bestText)?.checksOk ? bestText : bestZone
-  return { page, text: bestText, mrzText, fastPath: false }
+
+  // 台胞证/通行证：中文姓名区整页识别常变乱码，用拼音行锚点裁块补识别
+  // （OCR 常在中文字间插空格，触发判断先去掉空白）
+  let cnNameHint = ''
+  const compactText = bestText.replace(/\s+/g, '')
+  if (/通行证|台胞证|回乡证/.test(compactText) || /INTENDED\s+FOR/i.test(bestText)) {
+    cnNameHint = await ocrCnNameAbovePinyin(prepared, full.words, page, full.offsetX, full.offsetY)
+  }
+  return { page, text: bestText, mrzText, fastPath: false, cnNameHint }
 }
 
 /**
