@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { StatusChip } from '@/components/StatusChip'
 import { readSheet, sheetToCrew, exportWorkbook } from '@/lib/excel'
+import { parseImoFile, type ImoMeta } from '@/lib/imo'
 import { compareCrew, summarize, type CompareResult } from '@/lib/compare'
 import { useCrew } from '@/lib/store'
 import { FIELD_LABELS, type CrewMember, type FieldKey } from '@/lib/types'
@@ -13,6 +14,8 @@ interface SideState {
   fileName: string
   members: CrewMember[]
   usingCurrentList: boolean
+  /** IMO CREW LIST 解析出的船舶信息（非 IMO 格式为空） */
+  imoMeta?: ImoMeta
 }
 
 export function CompareSection() {
@@ -25,6 +28,16 @@ export function CompareSection() {
 
   const loadSide = async (file: File, set: (s: SideState) => void) => {
     try {
+      // 优先按 IMO CREW LIST 版式解析（复合单元格拆分、船名/港口信息提取）
+      const imo = await parseImoFile(file)
+      if (imo) {
+        set({ fileName: file.name, members: imo.members, usingCurrentList: false, imoMeta: imo.meta })
+        setResult(null)
+        toast.success(
+          `已识别 IMO CREW LIST：${imo.meta.shipName || file.name}，${imo.members.length} 名船员`,
+        )
+        return
+      }
       const sheet = await readSheet(file)
       const members = sheetToCrew(sheet, file.name)
       if (members.length === 0) {
@@ -127,7 +140,16 @@ export function CompareSection() {
             使用当前识别名单（{crew.length} 条）
           </Button>
         )}
-        {side && <span className="max-w-[200px] truncate text-xs text-muted-foreground">{side.fileName}</span>}
+        {side && (
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className="max-w-[220px] truncate text-xs text-muted-foreground">{side.fileName}</span>
+            {side.imoMeta && (
+              <span className="max-w-[260px] truncate text-xs text-accent">
+                IMO · {[side.imoMeta.shipName, side.imoMeta.port, side.imoMeta.arrivalDate].filter(Boolean).join(' → ') || '已识别'}
+              </span>
+            )}
+          </div>
+        )}
         <input
           ref={inputRef}
           type="file"
@@ -149,9 +171,10 @@ export function CompareSection() {
     <div className="space-y-6">
       <header>
         <p className="micro-label mb-1">03 · 清单比对</p>
-        <h2 className="text-2xl font-semibold tracking-tight">识别清单 × 单窗导入清单，逐字段核对</h2>
+        <h2 className="text-2xl font-semibold tracking-tight">识别清单 × IMO / 单窗清单，逐字段核对</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          按证件号码自动匹配船员，逐字段比对两份清单的差异，导入单一窗口前先过一遍，避免退单。
+          按证件号码自动匹配船员（同时认护照号与海员证号），逐字段比对差异；支持直接上传 IMO CREW LIST
+          作为基准名单，姓名词序、国籍代码（IDN/INDONESIAN）等写法差异自动兼容，导入单一窗口前先过一遍，避免退单。
         </p>
       </header>
 
@@ -169,8 +192,8 @@ export function CompareSection() {
           <ArrowLeftRight className="h-5 w-5" />
         </div>
         <SideCard
-          title="单窗导入清单"
-          hint="准备导入单一窗口的 Excel 清单"
+          title="IMO / 单窗清单"
+          hint="IMO CREW LIST（自动识别版式），或准备导入单一窗口的 Excel 清单"
           side={sideB}
           onPick={() => refB.current?.click()}
           inputRef={refB}

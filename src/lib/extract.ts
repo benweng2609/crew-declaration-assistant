@@ -108,7 +108,8 @@ const RULES: Rule[] = [
       /出生(?:地|地点)[:：\s]*([^\n]{2,20})/,
       /(?:Place of Birth)[:：\s]*([^\n]{2,30})/i,
     ],
-    post: (v) => v.trim(),
+    // 含数字说明吞并了相邻的出生日期行（如 "06 JUL 1984 LM PEMALANG"），宁可留空不可填错
+    post: (v) => (/\d/.test(v) ? '' : v.trim()),
   },
 ]
 

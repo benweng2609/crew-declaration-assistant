@@ -44,6 +44,8 @@ export interface CrewMember {
   fieldSources: Partial<Record<FieldKey, FieldSource>>
   /** 识别完整度 0~1 */
   confidence: number
+  /** 备用证件号（如 IMO 名单同时列出护照号与海员证号，另一个进这里用于跨表匹配） */
+  altDocNumbers?: string[]
 }
 
 export function emptyFields(): Record<FieldKey, string> {
