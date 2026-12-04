@@ -52,11 +52,80 @@ async function ocrCanvas(worker: Worker, canvas: HTMLCanvasElement): Promise<Ocr
   return res.data.text
 }
 
+/** 文字内容密度：用于判断版面分析是否失败（只识别出几根竖线说明被边框/底纹干扰） */
+function wordCharCount(t: string): number {
+  const m = t.match(/[一-鿿A-Za-z0-9]/g)
+  return m ? m.length : 0
+}
+
+/** 四边各内缩 trim 比例裁掉边框（证件放在桌面/底纹上扫描时，边缘纹理会让 Tesseract 整页放弃识别） */
+function trimCanvas(canvas: HTMLCanvasElement, trim: number): HTMLCanvasElement {
+  const mx = Math.round(canvas.width * trim)
+  const my = Math.round(canvas.height * trim)
+  const w = canvas.width - mx * 2
+  const h = canvas.height - my * 2
+  if (w < 200 || h < 200) return canvas
+  const out = document.createElement('canvas')
+  out.width = w
+  out.height = h
+  out.getContext('2d')!.drawImage(canvas, mx, my, w, h, 0, 0, w, h)
+  return out
+}
+
 async function ocrPageCanvas(worker: Worker, canvas: HTMLCanvasElement, page: number): Promise<OcrPageResult> {
-  const text = await ocrCanvas(worker, canvas)
+  const prepared = prepareCanvas(canvas)
+  let bestText = await ocrCanvas(worker, prepared)
+  let bestCanvas = prepared
+  // 版面分析失败兜底：整页几乎没字时，逐步内缩边缘去掉边框干扰后重试
+  for (const trim of [0.04, 0.08]) {
+    if (wordCharCount(bestText) >= 30) break
+    const trimmed = trimCanvas(prepared, trim)
+    const t = await ocrCanvas(worker, trimmed)
+    if (wordCharCount(t) > wordCharCount(bestText)) {
+      bestText = t
+      bestCanvas = trimmed
+    }
+  }
+  const text = bestText
   const { parseMrz } = await import('./mrz')
-  const mrzText = parseMrz(text)?.checksOk ? text : await ocrMrzZone(worker, canvas)
+  const mrzText = parseMrz(text)?.checksOk ? text : await ocrMrzZone(worker, bestCanvas)
   return { page, text, mrzText }
+}
+
+/**
+ * 扫描件预处理：证件常只贴在 A4 纸一角，整页留白会让 Tesseract 版面分析失败（整页返回空）→ 裁掉空白边
+ */
+function prepareCanvas(canvas: HTMLCanvasElement): HTMLCanvasElement {
+  const ctx = canvas.getContext('2d')!
+  const { width, height } = canvas
+  const data = ctx.getImageData(0, 0, width, height).data
+  let minX = width, minY = height, maxX = 0, maxY = 0
+  const step = 4
+  for (let y = 0; y < height; y += step) {
+    for (let x = 0; x < width; x += step) {
+      const i = (y * width + x) * 4
+      if (data[i] < 235 || data[i + 1] < 235 || data[i + 2] < 235) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) return canvas
+  const pad = 16
+  minX = Math.max(0, minX - pad)
+  minY = Math.max(0, minY - pad)
+  maxX = Math.min(width, maxX + pad)
+  maxY = Math.min(height, maxY + pad)
+  const w = maxX - minX
+  const h = maxY - minY
+  if (w * h >= 0.92 * width * height) return canvas
+  const cropped = document.createElement('canvas')
+  cropped.width = w
+  cropped.height = h
+  cropped.getContext('2d')!.drawImage(canvas, minX, minY, w, h, 0, 0, w, h)
+  return cropped
 }
 
 async function ocrImageFile(worker: Worker, file: File): Promise<OcrPageResult[]> {

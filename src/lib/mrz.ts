@@ -75,9 +75,13 @@ export function parseMrz(text: string): MrzResult | null {
   for (let i = 0; i < lines.length - 1; i++) {
     const l1 = lines[i]
     const l2 = lines[i + 1]
-    // 第一行以证件类型字母开头（P 普通护照 / S 或 PM 公务、海员证常见 PS/PM/PO）
-    if (!/^[A-Z][A-Z<][A-Z]{3}/.test(l1)) continue
+    // 第一行以证件类型字母开头（P 普通护照 / S 海员证，含 PS/PM/PO）；
+    // 台胞证底部的英文标语（THIS CARD…）恰好 T 开头也带长数字串，收紧到 P/S 防止误当机读区
+    if (!/^[PS][A-Z<][A-Z]{3}/.test(l1)) continue
     if (!/^[A-Z0-9<]{9}[A-Z0-9]/.test(l2)) continue
+    // 真机读区第二行含证件号校验位 + 出生日期 + 有效期等至少 10 个数字；
+    // 证件上的英文标语行（THIS CARD IS INTENDED…）几乎没数字，不卡这条会被校验位自纠错强行"修正"出假证件号
+    if ((l2.match(/\d/g) ?? []).length < 10) continue
 
     const pad = (s: string, n: number) => (s + '<'.repeat(n)).slice(0, n)
     const line1 = pad(l1, 44)

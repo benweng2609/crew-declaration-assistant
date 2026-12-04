@@ -68,7 +68,8 @@ const RULES: Rule[] = [
       /(?:证件号码|证件号|护照号码|护照号|海员证号码|海员证号|证书编号|证书号码|号码)[:：\s]*([A-Z0-9]{5,18})/i,
       /(?:Passport No|Document No|Book No|No\.)[:：\s]*([A-Z0-9]{5,18})/i,
     ],
-    post: (v) => v.toUpperCase(),
+    // 证件号必然含数字；纯字母（如 OCR 把花纹读成 DAAMOMSON）是噪声，拒绝以让兜底规则接管
+    post: (v) => (/\d/.test(v) ? v.toUpperCase() : ''),
   },
   {
     key: 'rank',
@@ -121,7 +122,7 @@ function normalizeOcrText(text: string): string {
   let t = text
     .replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff·])/g, '')
     .replace(/(?<=[0-9年月日])[ \t]+(?=[0-9年月日])/g, '')
-  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \t]*[:：])`, 'g'), '\n$1')
+  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \\t]*[:：])`, 'g'), '\n$1')
   return t.replace(/[ \t]+/g, ' ')
 }
 
@@ -151,29 +152,42 @@ export function extractFields(text: string): Partial<Record<FieldKey, string>> {
  * - 证件号码为 8 位数字，标签 OCR 识别率差
  */
 function fixupTravelPermit(flat: string, out: Partial<Record<FieldKey, string>>) {
-  if (!/通行证|台胞证|回乡证/.test(flat)) return
+  // 触发条件：红色标题底纹干扰下整行可能丢失，页脚英文标语每张台胞证都有且 OCR 友好，作为兜底
+  if (!/通行证|台胞证|回乡证|来往大陆/.test(flat) && !/(?:IN)?TENDED\s+FOR\s+I[T4]S\s+HOLDER/i.test(flat)) return
 
   // 日期区间 → 签发日期 + 有效期至
-  // OCR 常把分隔点读丢（"2024 09.04"）或被空格归一化粘连（"202409.04"），年月间分隔符允许缺失
+  // OCR 常把分隔点读丢（"2024 09.04"）或被空格归一化粘连（"202409.04"），年月间分隔符允许缺失；
+  // 区间分隔横杠可能被读丢成纯空格，两个完整日期相邻即视为区间
   const range = flat.match(
-    /(\d{4})[.\-/\s]?(\d{2})[.\-/](\d{2})\s*[-–—~至一]+\s*(\d{4})[.\-/\s]?(\d{2})[.\-/](\d{2})/,
+    /(\d{4})[.\-/\s]?(\d{2})[.\-/](\d{2})\s*[-–—~至一]+\s*(\d{4})[.\-/\s]?(\d{2})[.\-/](\d{2})|(\d{4})[.\-/](\d{2})[.\-/](\d{2})\s+(\d{4})[.\-/](\d{2})[.\-/](\d{2})/,
   )
   if (range) {
-    if (!out.issueDate) out.issueDate = `${range[1]}-${range[2].padStart(2, '0')}-${range[3].padStart(2, '0')}`
-    out.expiryDate = `${range[4]}-${range[5].padStart(2, '0')}-${range[6].padStart(2, '0')}`
+    const g = range[1] ? range.slice(1, 7) : range.slice(7, 13)
+    if (!out.issueDate) out.issueDate = `${g[0]}-${g[1].padStart(2, '0')}-${g[2].padStart(2, '0')}`
+    out.expiryDate = `${g[3]}-${g[4].padStart(2, '0')}-${g[5].padStart(2, '0')}`
   }
 
-  // 拼音姓名：CHU, CHIA-SHYUNG（OCR 可能把逗号读成句点、空格读成连字符）
+  // 拼音姓名：CHU, CHIA-SHYUNG（OCR 可能把逗号读丢或读成句点、空格读成连字符）
   const pinyinRe = /\b([A-Z]{2,15})[,.,，]\s*-?\s*([A-Z]{2,15}(?:-[A-Z]{2,15})+)\b/
   if (!out.nameEn) {
-    const m = flat.match(pinyinRe)
+    const m =
+      flat.match(pinyinRe) ??
+      // 逗号丢失："HSUEH YU-LUN"、"WU ECGHAO-HSUAN"
+      flat.match(/\b([A-Z]{2,15})\s+([A-Z]{2,15}(?:-[A-Z]{2,15})+)\b/)
     if (m) out.nameEn = `${m[1]} ${m[2].replace(/-/g, ' ')}`
+    else {
+      // 空格也丢失、整体粘连："CHENMIN-SHENG"（两段都 ≥4 个字母，避免误吃 YU-LUN 这类短音节）
+      const m2 = flat.match(/\b([A-Z]{4,15})-([A-Z]{4,15})\b/)
+      if (m2) out.nameEn = `${m2[1]} ${m2[2]}`
+    }
   }
 
   // 中文姓名：拼音行相邻的纯中文行（台胞证姓名无「姓名」标签，剔除标点再判断）
   if (!out.name) {
     const lines = flat.split('\n').map((l) => l.trim()).filter(Boolean)
-    const idx = lines.findIndex((l) => /[A-Z]{2,15}[,.,，]\s*-?\s*[A-Z]{2,}/.test(l))
+    const idx = lines.findIndex(
+      (l) => /[A-Z]{2,15}[,.,，\s]\s*-?\s*[A-Z]{2,}/.test(l) && !/INTENDED|TENDED|HOLDER|MAINLAND|TRAVEL/i.test(l),
+    )
     if (idx >= 0) {
       for (const l of [lines[idx - 1], lines[idx + 1]]) {
         const pure = (l ?? '').replace(/[^\u4e00-\u9fff]/g, '')
@@ -185,9 +199,13 @@ function fixupTravelPermit(flat: string, out: Partial<Record<FieldKey, string>>)
     }
   }
 
-  // 证件号码：8 位数字独立成行，优先取「证件号码」标签附近的
+  // 证件号码：8 位数字独立成行，优先取「证件号码」标签附近的；OCR 多读一两位（常把签发次数粘连进来）成 9-10 位时取前 8 位（台胞证号固定 8 位）
   if (!out.docNumber) {
     const m = flat.match(/证件号码[\s\S]{0,24}?(\d{8})\b/) ?? flat.match(/\b(\d{8})\b/)
     if (m) out.docNumber = m[1]
+    else {
+      const m9 = flat.match(/证件号码[\s\S]{0,24}?\b(\d{9,10})\b/) ?? flat.match(/\b(\d{9,10})\b/)
+      if (m9) out.docNumber = m9[1].slice(0, 8)
+    }
   }
 }
