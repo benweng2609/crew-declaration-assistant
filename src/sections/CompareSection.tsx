@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowLeftRight, Download, GitCompareArrows, Info, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -6,7 +6,7 @@ import { StatusChip } from '@/components/StatusChip'
 import { readSheet, sheetToCrew, exportWorkbook } from '@/lib/excel'
 import { parseImoFile, type ImoMeta } from '@/lib/imo'
 import { compareCrew, summarize, type CompareResult } from '@/lib/compare'
-import { useCrew } from '@/lib/store'
+import { consumeComparePrefill, useCrew } from '@/lib/store'
 import { FIELD_LABELS, type CrewMember, type FieldKey } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -25,6 +25,14 @@ export function CompareSection() {
   const [result, setResult] = useState<CompareResult | null>(null)
   const refA = useRef<HTMLInputElement>(null)
   const refB = useRef<HTMLInputElement>(null)
+
+  // 从「生成申报表」跳入时，自动把生成名单填入识别清单侧（仅生效一次）
+  useEffect(() => {
+    const p = consumeComparePrefill()
+    if (p) {
+      setSideA({ fileName: p.fileName, members: p.members, usingCurrentList: false })
+    }
+  }, [])
 
   const loadSide = async (file: File, set: (s: SideState) => void) => {
     try {

@@ -142,3 +142,35 @@ export function subscribeCrew(listener: () => void): () => void {
 export function useCrew(): CrewMember[] {
   return useSyncExternalStore(subscribeCrew, getCrew)
 }
+
+/* ---------- 跨模块桥接：页面跳转 + 生成页预填比对 ---------- */
+
+export type SectionId = 'ocr' | 'generate' | 'compare' | 'templates'
+
+let navFn: ((s: SectionId) => void) | null = null
+
+/** App 挂载时注册导航回调 */
+export function registerNav(fn: (s: SectionId) => void): () => void {
+  navFn = fn
+  return () => {
+    if (navFn === fn) navFn = null
+  }
+}
+
+export function navTo(section: SectionId) {
+  navFn?.(section)
+}
+
+let comparePrefill: { members: CrewMember[]; fileName: string } | null = null
+
+/** 生成页把名单预填到比对页（识别清单侧） */
+export function setComparePrefill(members: CrewMember[], fileName: string) {
+  comparePrefill = { members, fileName }
+}
+
+/** 比对页挂载时取走预填数据（仅生效一次） */
+export function consumeComparePrefill(): { members: CrewMember[]; fileName: string } | null {
+  const p = comparePrefill
+  comparePrefill = null
+  return p
+}

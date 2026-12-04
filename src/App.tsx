@@ -7,8 +7,7 @@ import { CompareSection } from '@/sections/CompareSection'
 import { TemplatesSection } from '@/sections/TemplatesSection'
 import { CompatBanner } from '@/components/CompatBanner'
 import { cn } from '@/lib/utils'
-
-type SectionId = 'ocr' | 'generate' | 'compare' | 'templates'
+import { registerNav, type SectionId } from '@/lib/store'
 
 const NAV: { id: SectionId; label: string; desc: string; icon: typeof FileScan }[] = [
   { id: 'ocr', label: '证件识别', desc: '图片 / PDF → 名单', icon: FileScan },
@@ -19,6 +18,9 @@ const NAV: { id: SectionId; label: string; desc: string; icon: typeof FileScan }
 
 export default function App() {
   const [section, setSection] = useState<SectionId>('ocr')
+
+  // 注册全局导航，供其他模块（如生成页 → 比对页）跳转
+  useEffect(() => registerNav(setSection), [])
 
   // 页面空闲时预加载识别引擎模块，避免用户上传时才从网络拉取（github.io 访问不稳定时尤为关键）
   useEffect(() => {

@@ -1,12 +1,13 @@
 import { useMemo, useRef, useState } from 'react'
-import { ArrowRight, Download, FileSpreadsheet, Info, Upload } from 'lucide-react'
+import { ArrowRight, Download, FileSpreadsheet, GitCompareArrows, Info, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { StatusChip } from '@/components/StatusChip'
 import { BUILTIN_TEMPLATES, loadCustomTemplates, type PortTemplate } from '@/lib/templates'
-import { addCrew, useCrew } from '@/lib/store'
+import { addCrew, navTo, setComparePrefill, useCrew } from '@/lib/store'
 import { exportByTemplate, readSheet, sheetToCrew } from '@/lib/excel'
-import { FIELD_LABELS, KEY_FIELDS, daysUntilExpiry, isExpired, isExpiringSoon, EXPIRING_SOON_DAYS, type FieldKey } from '@/lib/types'
+import { FIELD_LABELS, KEY_FIELDS, daysUntilExpiry, isExpired, isExpiringSoon, EXPIRING_SOON_DAYS, type CrewMember, type FieldKey } from '@/lib/types'
+import { cn } from '@/lib/utils'
 
 export function GenerateSection() {
   const crew = useCrew()
@@ -57,6 +58,29 @@ export function GenerateSection() {
     } else {
       toast.success(`已按「${tpl.name}」模板生成申报清单`)
     }
+  }
+
+  /** 预览单元格取值：与 exportByTemplate 的映射口径完全一致 */
+  const previewCell = (m: CrewMember, idx: number, col: string): string | number => {
+    const map = tpl?.mapping[col]
+    if (map === 'seq') return idx + 1
+    if (!map) return ''
+    return m.fields[map]
+  }
+
+  /** 有效期列按到期状态着色：过期红字、临期黄字 */
+  const expiryTone = (m: CrewMember, col: string): string => {
+    if (tpl?.mapping[col] !== 'expiryDate') return ''
+    if (isExpired(m.fields.expiryDate)) return 'font-semibold text-danger'
+    if (isExpiringSoon(m.fields.expiryDate)) return 'font-semibold text-warning'
+    return ''
+  }
+
+  const sendToCompare = () => {
+    if (crew.length === 0) return
+    setComparePrefill(crew, `生成清单（${tpl?.name ?? '当前模板'}）`)
+    navTo('compare')
+    toast.info('已把当前名单带入「清单比对」的识别清单侧，上传 IMO / 单窗清单后即可比对')
   }
 
   return (
@@ -151,6 +175,9 @@ export function GenerateSection() {
           <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()}>
             <Upload className="mr-1 h-3.5 w-3.5" /> 从 Excel 导入名单
           </Button>
+          <Button variant="outline" size="sm" onClick={sendToCompare} disabled={crew.length === 0}>
+            <GitCompareArrows className="mr-1 h-3.5 w-3.5" /> 送去清单比对
+          </Button>
           <Button size="sm" onClick={generate} disabled={crew.length === 0}>
             <Download className="mr-1 h-3.5 w-3.5" /> 生成并下载申报表
           </Button>
@@ -167,6 +194,54 @@ export function GenerateSection() {
           />
         </div>
       </div>
+
+      {/* 生成结果预览：列与导出文件完全一致 */}
+      {tpl && crew.length > 0 && (
+        <div className="rounded-lg border bg-card">
+          <div className="flex flex-wrap items-center gap-2 border-b px-4 py-3">
+            <p className="mr-auto text-sm font-medium">
+              生成预览 · <span className="text-muted-foreground">{tpl.name}</span>
+            </p>
+            <StatusChip tone="muted">{crew.length} 行 × {tpl.columns.length} 列</StatusChip>
+            <Button variant="outline" size="sm" onClick={sendToCompare}>
+              <GitCompareArrows className="mr-1 h-3.5 w-3.5" /> 送去清单比对
+            </Button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[720px] border-collapse text-sm">
+              <thead>
+                <tr className="border-b bg-muted/60">
+                  {tpl.columns.map((col) => (
+                    <th key={col} className="micro-label whitespace-nowrap px-3 py-2.5 text-left font-medium">
+                      {col}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {crew.map((m, idx) => (
+                  <tr key={m.id} className="border-b last:border-0">
+                    {tpl.columns.map((col) => {
+                      const v = previewCell(m, idx, col)
+                      return (
+                        <td
+                          key={col}
+                          className={cn('data-cell whitespace-nowrap px-3 py-1.5', expiryTone(m, col))}
+                        >
+                          {v === '' ? <span className="text-muted-foreground">—</span> : v}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="border-t px-4 py-2 text-xs text-muted-foreground">
+            预览即导出内容；有效期列过期显示红字、{EXPIRING_SOON_DAYS} 天内到期显示黄字。修改数据请回「证件识别」页。
+          </p>
+        </div>
+      )}
 
       {/* 证件过期红字提示 */}
       {expired.length > 0 && (
