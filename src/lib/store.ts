@@ -131,7 +131,20 @@ export function updateCrewMember(id: string, patch: Partial<CrewMember>) {
 
 export function removeCrewMember(id: string) {
   crew = crew.filter((m) => m.id !== id)
+  thumbs.delete(id)
   emit()
+}
+
+/* ---------- 识别页缩略图（仅内存，不持久化；页面刷新后丢失） ---------- */
+
+const thumbs = new Map<string, string>()
+
+export function setMemberThumb(id: string, dataUrl: string) {
+  thumbs.set(id, dataUrl)
+}
+
+export function getMemberThumb(id: string): string | undefined {
+  return thumbs.get(id)
 }
 
 export function subscribeCrew(listener: () => void): () => void {

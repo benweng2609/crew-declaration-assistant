@@ -123,7 +123,7 @@ function normalizeOcrText(text: string): string {
   let t = text
     .replace(/(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff·])/g, '')
     .replace(/(?<=[0-9年月日])[ \t]+(?=[0-9年月日])/g, '')
-  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \t]*[:：])`, 'g'), '\n$1')
+  t = t.replace(new RegExp(`(${KNOWN_LABELS.join('|')})(?=[ \\t]*[:：])`, 'g'), '\n$1')
   return t.replace(/[ \t]+/g, ' ')
 }
 
@@ -199,6 +199,20 @@ function fixupTravelPermit(flat: string, out: Partial<Record<FieldKey, string>>)
       }
     }
   }
+  // 姓名兜底：台胞证姓名是标题行「台湾居民来往大陆通行证」下方首个 2~4 字纯中文行
+  // （拼音行污损读不出时，上面的相邻行定位会失效）
+  if (!out.name) {
+    const lines = flat.split('\n').map((l) => l.trim()).filter(Boolean)
+    const titleIdx = lines.findIndex((l) => /通行证|台胞证|回乡证/.test(l.replace(/\s+/g, '')))
+    const isBlack = (s: string) => /台湾|居民|来往|大陆|通行|中华|人民|共和|签发|机关|出生|日期|性别|号码|证件|管理|出入|姓名|国家|次数|有效|期限|地点/.test(s)
+    for (const l of lines.slice(titleIdx >= 0 ? titleIdx + 1 : 0, (titleIdx >= 0 ? titleIdx + 1 : 0) + 4)) {
+      const pure = l.replace(/[^\u4e00-\u9fff]/g, '')
+      if (pure.length >= 2 && pure.length <= 4 && !isBlack(pure)) {
+        out.name = pure
+        break
+      }
+    }
+  }
 
   // 出生日期：证件上唯一一个 19xx 开头的日期（签发/有效期都是 20xx）
   if (!out.birthDate) {
@@ -213,13 +227,15 @@ function fixupTravelPermit(flat: string, out: Partial<Record<FieldKey, string>>)
     if (gm) out.gender = gm[1]
   }
 
-  // 证件号码：8 位数字独立成行，优先取「证件号码」标签附近的；OCR 多读一两位（常把签发次数粘连进来）成 9-10 位时取前 8 位（台胞证号固定 8 位）
+  // 证件号码：8 位数字独立成行。OCR 归一化会把「号码 + 签发次数」粘连成 9-10 位
+  // （"05041864 05" → "0504186405"），此时前 8 位是号码、后 2 位是签发次数；
+  // 必须先匹配粘连形态再匹配纯 8 位，否则 \b 会从粘连串中间错位截取
   if (!out.docNumber) {
-    const m = flat.match(/证件号码[\s\S]{0,24}?(\d{8})\b/) ?? flat.match(/\b(\d{8})\b/)
-    if (m) out.docNumber = m[1]
+    const glued = flat.match(/证件号码[\s\S]{0,24}?\b(\d{9,10})\b/) ?? flat.match(/\b(\d{9,10})\b/)
+    if (glued) out.docNumber = glued[1].slice(0, 8)
     else {
-      const m9 = flat.match(/证件号码[\s\S]{0,24}?\b(\d{9,10})\b/) ?? flat.match(/\b(\d{9,10})\b/)
-      if (m9) out.docNumber = m9[1].slice(0, 8)
+      const m = flat.match(/证件号码[\s\S]{0,24}?(\d{8})\b/) ?? flat.match(/\b(\d{8})\b/)
+      if (m) out.docNumber = m[1]
     }
   }
 }

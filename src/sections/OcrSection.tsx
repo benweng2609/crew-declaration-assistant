@@ -7,7 +7,7 @@ import { StatusChip } from '@/components/StatusChip'
 import { Button } from '@/components/ui/button'
 import { parseMrz } from '@/lib/mrz'
 import { extractFields } from '@/lib/extract'
-import { addCrew, mergeCrew, setCrew, useCrew } from '@/lib/store'
+import { addCrew, mergeCrew, setCrew, setMemberThumb, useCrew } from '@/lib/store'
 import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember, type FieldKey } from '@/lib/types'
 import { exportWorkbook } from '@/lib/excel'
 import { cn } from '@/lib/utils'
@@ -45,10 +45,9 @@ export function OcrSection() {
     const members: CrewMember[] = []
     for (const page of pages) {
       const text = page.text
-      // fastPath 页 text 只有上半页字段区，机读区结果在 mrzText；两者皆空才跳过
       if (!text.trim() && !page.mrzText.trim()) continue
 
-      // 主文本 MRZ 校验位全对才直接采用；否则与机读区白名单二次识别结果按字段合并（二次识别优先）
+      // 主文本 MRZ 校验位全对才直接采用；否则与机读区兜底识别结果按字段合并（兜底识别优先）
       const mrzMain = parseMrz(text)
       const mrzAlt = mrzMain?.checksOk ? null : parseMrz(page.mrzText)
       const mrzFields: Partial<Record<FieldKey, string>> = { ...mrzMain?.fields, ...mrzAlt?.fields }
@@ -72,10 +71,18 @@ export function OcrSection() {
         fieldSources.name = fieldSources.nameEn
       }
 
-      // 台胞证等整页识别读不出中文姓名时，用拼音锚点补识别的结果兜底
-      if (!fields.name && page.cnNameHint) {
-        fields.name = page.cnNameHint
-        fieldSources.name = 'ocr'
+      // 低置信度标记：字段值在识别行中找到且行置信度 ≥ 阈值才放心；找不到或低分都标黄待核对。
+      // 机读区（MRZ）字段有校验位背书，不标。
+      const lowConf: Partial<Record<FieldKey, boolean>> = {}
+      const norm = (s: string) => s.toUpperCase().replace(/[^0-9A-Z一-鿿]/g, '')
+      for (const k of FIELD_KEYS) {
+        const v = norm(fields[k])
+        if (v.length < 2 || fieldSources[k] === 'mrz') continue
+        const hits = page.lines.filter((l) => {
+          const nl = norm(l.text)
+          return nl.length >= 2 && (nl.includes(v) || v.includes(nl))
+        })
+        if (hits.length === 0 || Math.max(...hits.map((l) => l.confidence)) < 0.85) lowConf[k] = true
       }
 
       const meaningful = fields.name || fields.docNumber || fields.nameEn
@@ -86,20 +93,23 @@ export function OcrSection() {
           if (!prev.fields[k] && fields[k]) {
             prev.fields[k] = fields[k]
             prev.fieldSources[k] = fieldSources[k]
+            if (lowConf[k]) prev.lowConf = { ...prev.lowConf, [k]: true }
           }
         }
         prev.confidence = calcConfidence(prev.fields)
         continue
       }
 
-      members.push(
-        createCrewMember({
-          fields,
-          fieldSources,
-          source: pages.length > 1 ? `${item.file.name} · 第${page.page}页` : item.file.name,
-          confidence: calcConfidence(fields),
-        }),
-      )
+      const member = createCrewMember({
+        fields,
+        fieldSources,
+        lowConf,
+        source: pages.length > 1 ? `${item.file.name} · 第${page.page}页` : item.file.name,
+        confidence: calcConfidence(fields),
+      })
+      // 缩略图登记（仅内存），结果表格悬停「来源文件」可核对原图
+      if (page.thumb) setMemberThumb(member.id, page.thumb)
+      members.push(member)
     }
     return members
   }
@@ -123,7 +133,7 @@ export function OcrSection() {
             const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
             patchQueue(item.id, {
               status: 'done',
-              message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}${fastPages > 0 ? ` · ${fastPages} 人走 MRZ 快速通道` : ''}`,
+              message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}`,
             })
           } else {
             totalFailed++
@@ -197,7 +207,7 @@ export function OcrSection() {
         accept="image/*,.pdf"
         onFiles={onFiles}
         title="点击选择或拖入证件图片 / PDF，支持整批多选"
-        hint="同一船员的多个证件自动按人合并 · 建议图片清晰、四角完整 · 首次使用需下载识别引擎（约 40MB）"
+        hint="同一船员的多个证件自动按人合并 · 建议图片清晰、四角完整 · 首次使用需下载识别模型（约 22MB）"
       />
 
       {queue.length > 0 && (
