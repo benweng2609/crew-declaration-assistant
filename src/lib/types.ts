@@ -89,10 +89,21 @@ export function normalizeDate(raw: string): string {
     JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
     JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12',
   }
-  m = s.toUpperCase().match(/(\d{1,2})\s*([A-Z]{3})\s*(\d{2,4})/)
+  m = s.toUpperCase().match(/(\d{1,2})\s*[.\-/]?\s*([A-Z]{3})\s*[.\-/]?\s*(\d{2,4})/)
   if (m && months[m[2]]) {
     const y = m[3].length === 2 ? (Number(m[3]) <= 40 ? `20${m[3]}` : `19${m[3]}`) : m[3]
     return `${y}-${months[m[2]]}-${m[1].padStart(2, '0')}`
+  }
+  // 月份含 OCR 形近误读（"200GT1991" 即 20OCT1991）：数字归字母后按 2/3 字符匹配，
+  // 唯一命中才采信（如 JUH 同时近似 JUN/JUL，拒绝）
+  m = s.toUpperCase().match(/(\d{1,2})\s*[.\-/]?\s*([A-Z0-9]{3})\s*[.\-/]?\s*(\d{2,4})/)
+  if (m && /\d/.test(m[2])) {
+    const token = m[2].replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B')
+    const cands = Object.keys(months).filter((k) => [...k].filter((ch, i) => token[i] === ch).length >= 2)
+    if (cands.length === 1) {
+      const y = m[3].length === 2 ? (Number(m[3]) <= 40 ? `20${m[3]}` : `19${m[3]}`) : m[3]
+      return `${y}-${months[cands[0]]}-${m[1].padStart(2, '0')}`
+    }
   }
   m = s.match(/(\d{1,2})\s*[-/]\s*(\d{1,2})\s*[-/]\s*(\d{4})/)
   if (m) return `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`
