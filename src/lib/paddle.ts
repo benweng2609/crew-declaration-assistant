@@ -35,26 +35,73 @@ const MODEL_BASES = [
   'https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main',
 ]
 
-async function createService(): Promise<PaddleService> {
-  const mod = await import('ppu-paddle-ocr/web')
+const MODEL_FILES = {
+  detection: '/detection/PP-OCRv5_mobile_det_infer.onnx',
+  recognition: '/recognition/PP-OCRv5_mobile_rec_infer.onnx',
+  charactersDictionary: '/recognition/ppocrv5_dict.txt',
+} as const
+
+const MODEL_TOTAL_MB = 22
+
+/** 带进度与超时的模型下载（SDK 自带拉取无进度、单文件最长卡 15 分钟，不可用） */
+async function fetchModel(url: string, onBytes: (n: number) => void, timeoutMs = 180_000): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), referrerPolicy: 'no-referrer' })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  if (!res.body) return res.arrayBuffer()
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let got = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    chunks.push(value)
+    got += value.length
+    onBytes(value.length)
+  }
+  const out = new Uint8Array(got)
+  let o = 0
+  for (const c of chunks) {
+    out.set(c, o)
+    o += c.length
+  }
+  return out.buffer
+}
+
+async function loadModelBuffers(): Promise<{ detection: ArrayBuffer; recognition: ArrayBuffer; charactersDictionary: ArrayBuffer }> {
   let lastErr: unknown
   for (const base of MODEL_BASES) {
+    let got = 0
+    let lastReport = 0
+    const onBytes = (n: number) => {
+      got += n
+      if (got - lastReport > 1024 * 1024) {
+        lastReport = got
+        statusHook?.(`正在下载识别模型：${(got / 1048576).toFixed(1)} / 约 ${MODEL_TOTAL_MB} MB（仅首次，之后走浏览器缓存）…`)
+      }
+    }
     try {
-      statusHook?.(`正在加载 PaddleOCR 模型（约 22MB，首次需下载，之后走浏览器缓存）…`)
-      const svc = new mod.PaddleOcrService({
-        model: {
-          detection: `${base}/detection/PP-OCRv5_mobile_det_infer.onnx`,
-          recognition: `${base}/recognition/PP-OCRv5_mobile_rec_infer.onnx`,
-          charactersDictionary: `${base}/recognition/ppocrv5_dict.txt`,
-        },
-      })
-      await svc.initialize()
-      return svc as unknown as PaddleService
+      statusHook?.(`正在下载识别模型（共约 ${MODEL_TOTAL_MB} MB，仅首次）…`)
+      const [detection, recognition, charactersDictionary] = await Promise.all([
+        fetchModel(base + MODEL_FILES.detection, onBytes),
+        fetchModel(base + MODEL_FILES.recognition, onBytes),
+        fetchModel(base + MODEL_FILES.charactersDictionary, onBytes),
+      ])
+      return { detection, recognition, charactersDictionary }
     } catch (e) {
       lastErr = e
+      statusHook?.('模型源连接失败，正在切换镜像重试…')
     }
   }
   throw lastErr
+}
+
+async function createService(): Promise<PaddleService> {
+  const mod = await import('ppu-paddle-ocr/web')
+  const model = await loadModelBuffers()
+  statusHook?.('模型下载完成，正在初始化推理引擎（首次约需 1~2 分钟）…')
+  const svc = new mod.PaddleOcrService({ model })
+  await svc.initialize()
+  return svc as unknown as PaddleService
 }
 
 function ensureService(): Promise<PaddleService> {

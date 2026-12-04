@@ -155,6 +155,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   const maxPages = Math.min(pdf.numPages, 60)
   // 渲染一页就立刻送识别（识别层内部串行排队），渲染与识别流水线并行
   const tasks: Promise<OcrPageResult>[] = []
+  let donePages = 0
   for (let p = 1; p <= maxPages; p++) {
     const page = await pdf.getPage(p)
     const viewport = page.getViewport({ scale: 2 })
@@ -163,7 +164,13 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
     canvas.height = viewport.height
     await page.render({ canvasContext: canvas.getContext('2d')!, viewport, canvas }).promise
     page.cleanup()
-    tasks.push(ocrPageCanvas(canvas, p))
+    tasks.push(
+      ocrPageCanvas(canvas, p).then((r) => {
+        donePages++
+        statusHook?.(`正在识别文字：第 ${donePages}/${maxPages} 页…`)
+        return r
+      }),
+    )
   }
   await task.destroy()
   const pages = await Promise.all(tasks)
