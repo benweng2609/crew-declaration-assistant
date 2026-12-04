@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Anchor, FileScan, FileSpreadsheet, GitCompareArrows, LayoutTemplate, ShieldCheck } from 'lucide-react'
 import { Toaster } from '@/components/ui/sonner'
 import { OcrSection } from '@/sections/OcrSection'
@@ -19,6 +19,18 @@ const NAV: { id: SectionId; label: string; desc: string; icon: typeof FileScan }
 
 export default function App() {
   const [section, setSection] = useState<SectionId>('ocr')
+
+  // 页面空闲时预加载识别引擎模块，避免用户上传时才从网络拉取（github.io 访问不稳定时尤为关键）
+  useEffect(() => {
+    const warm = () => {
+      import('@/lib/ocr').catch(() => {
+        /* 预热失败无碍，上传时会带重试再加载 */
+      })
+    }
+    const w = window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }
+    if (w.requestIdleCallback) w.requestIdleCallback(warm, { timeout: 3000 })
+    else setTimeout(warm, 1500)
+  }, [])
 
   return (
     <div className="flex min-h-dvh">

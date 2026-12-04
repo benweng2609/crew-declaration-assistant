@@ -28,13 +28,19 @@ export function OcrSection() {
     setQueue((q) => q.map((it) => (it.id === id ? { ...it, ...patch } : it)))
 
   const recognizeOne = async (item: QueueItem): Promise<CrewMember[]> => {
-    // 懒加载识别引擎；新版本部署后旧 chunk 可能 404，重试一次触发自动刷新
-    let ocrModule: typeof import('@/lib/ocr')
-    try {
-      ocrModule = await import('@/lib/ocr')
-    } catch {
-      ocrModule = await import('@/lib/ocr')
+    // 懒加载识别引擎：github.io 国内访问不稳定，失败时递增间隔重试 4 次
+    let ocrModule: typeof import('@/lib/ocr') | null = null
+    let lastErr: unknown
+    for (let attempt = 0; attempt < 4 && !ocrModule; attempt++) {
+      try {
+        ocrModule = await import('@/lib/ocr')
+      } catch (e) {
+        lastErr = e
+        patchQueue(item.id, { message: `识别引擎加载中（第 ${attempt + 1} 次重试）…` })
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
+      }
     }
+    if (!ocrModule) throw lastErr
     const pages = await ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
     const members: CrewMember[] = []
     for (const page of pages) {
