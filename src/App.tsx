@@ -5,6 +5,7 @@ import { OcrSection } from '@/sections/OcrSection'
 import { GenerateSection } from '@/sections/GenerateSection'
 import { CompareSection } from '@/sections/CompareSection'
 import { TemplatesSection } from '@/sections/TemplatesSection'
+import { CompatBanner } from '@/components/CompatBanner'
 import { cn } from '@/lib/utils'
 
 type SectionId = 'ocr' | 'generate' | 'compare' | 'templates'
@@ -70,6 +71,7 @@ export default function App() {
       {/* 主内容 */}
       <main className="ml-60 min-w-0 flex-1">
         <div className="mx-auto max-w-6xl px-6 py-8 lg:px-10">
+          <CompatBanner />
           {section === 'ocr' && <OcrSection />}
           {section === 'generate' && <GenerateSection />}
           {section === 'compare' && <CompareSection />}

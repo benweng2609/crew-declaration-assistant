@@ -28,6 +28,16 @@ npm run preview  # 预览构建产物
 
 要求 Node.js ≥ 18。首次使用 OCR 需联网下载识别引擎语言包（约 40MB），之后走浏览器缓存。
 
+## 浏览器兼容性
+
+| 浏览器 | 支持情况 |
+|---|---|
+| Chrome / Edge（119+，2023 年底后版本） | ✅ 推荐，识别速度与稳定性最佳 |
+| Firefox 121+ / Safari 17.4+ | ⚠️ 可用，识别速度较慢 |
+| 旧版 Edge（非 Chromium）、IE | ❌ 不支持 |
+
+工具内置兼容性检测：缺少关键能力时显示红色横幅，非推荐浏览器显示黄色提示。旧版浏览器已内置 `Promise.withResolvers` polyfill，PDF 识别可向下兼容。
+
 ## 部署到 GitHub Pages
 
 本仓库已内置 GitHub Actions 工作流（`.github/workflows/deploy.yml`），以本目录为仓库根目录 push 到 GitHub 后：
