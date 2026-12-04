@@ -72,6 +72,12 @@ export function OcrSection() {
         fieldSources.name = fieldSources.nameEn
       }
 
+      // 台胞证等整页识别读不出中文姓名时，用拼音锚点补识别的结果兜底
+      if (!fields.name && page.cnNameHint) {
+        fields.name = page.cnNameHint
+        fieldSources.name = 'ocr'
+      }
+
       const meaningful = fields.name || fields.docNumber || fields.nameEn
       if (!meaningful && members.length > 0) {
         // 本页没有提取到关键信息（可能是证书背面/附加页），把空白字段补到上一条
