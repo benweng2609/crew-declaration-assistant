@@ -94,22 +94,30 @@ export function parseMrz(text: string): MrzResult | null {
     const expiryFixed = fixByChecksum(line2.slice(21, 27), line2[27], true)
     const checksOk = docNumberFixed !== null && birthFixed !== null && expiryFixed !== null
 
-    // 姓名：SURNAME<<GIVEN<NAMES
-    const [surname = '', given = ''] = nameRaw.split('<<')
-    const nameEn = [surname.replace(/</g, ' ').trim(), given.replace(/</g, ' ').trim()]
-      .filter(Boolean)
-      .join(' ')
-
-    const fields: Partial<Record<FieldKey, string>> = {
-      nameEn,
-      docNumber: (docNumberFixed ?? line2.slice(0, 9)).replace(/</g, ''),
-      birthDate: normalizeDate(birthFixed ?? line2.slice(13, 19)),
-      expiryDate: normalizeDate(expiryFixed ?? line2.slice(21, 27)),
-      gender: sex === 'M' ? '男' : sex === 'F' ? '女' : '',
-      nationality: nationalityCode === 'CHN' ? '中国' : nationalityCode,
+    // 逐字段把关：只有通过校验位的字段才采用。
+    // 海员证等页面的英文印刷文字（如 THE PEOPLE'S REPUBLIC OF CHINA）可能被误匹配为机读区，
+    // 不逐字段校验就会把垃圾文本填进证件号/姓名栏。
+    const fields: Partial<Record<FieldKey, string>> = {}
+    if (docNumberFixed) fields.docNumber = docNumberFixed.replace(/</g, '')
+    if (birthFixed) fields.birthDate = normalizeDate(birthFixed)
+    if (expiryFixed) fields.expiryDate = normalizeDate(expiryFixed)
+    if (checksOk) {
+      // 姓名：SURNAME<<GIVEN<NAMES（无法校验，三项校验全过才采信）
+      const [surname = '', given = ''] = nameRaw.split('<<')
+      const nameEn = [surname.replace(/</g, ' ').trim(), given.replace(/</g, ' ').trim()]
+        .filter(Boolean)
+        .join(' ')
+      if (nameEn) fields.nameEn = nameEn
+      if (sex === 'M') fields.gender = '男'
+      else if (sex === 'F') fields.gender = '女'
+      if (nationalityCode) fields.nationality = nationalityCode === 'CHN' ? '中国' : nationalityCode
       // S 开头为海员证；P 开头（含 PS，如缅甸护照 Type PS）一律按护照处理
-      docType: docTypeRaw.startsWith('S') ? '海员证' : docTypeRaw.startsWith('P') ? '护照' : docTypeRaw,
+      fields.docType = docTypeRaw.startsWith('S') ? '海员证' : docTypeRaw.startsWith('P') ? '护照' : docTypeRaw
     }
+
+    // 一个字段都没通过校验 → 这不是机读区，继续找下一对候选行
+    if (Object.keys(fields).length === 0) continue
+
     const result: MrzResult = { fields, checksOk }
     if (checksOk) return result
     if (!fallback) fallback = result

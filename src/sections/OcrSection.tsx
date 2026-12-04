@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { parseMrz } from '@/lib/mrz'
 import { extractFields } from '@/lib/extract'
 import { addCrew, mergeCrew, setCrew, useCrew } from '@/lib/store'
-import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember } from '@/lib/types'
+import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember, type FieldKey } from '@/lib/types'
 import { exportWorkbook } from '@/lib/excel'
 import { cn } from '@/lib/utils'
 
@@ -47,21 +47,28 @@ export function OcrSection() {
       const text = page.text
       if (!text.trim()) continue
 
-      // 主文本 MRZ 校验位全对才直接采用；否则用机读区白名单二次识别的结果兜底
+      // 主文本 MRZ 校验位全对才直接采用；否则与机读区白名单二次识别结果按字段合并（二次识别优先）
       const mrzMain = parseMrz(text)
-      const mrz = mrzMain?.checksOk ? mrzMain : parseMrz(page.mrzText) ?? mrzMain
+      const mrzAlt = mrzMain?.checksOk ? null : parseMrz(page.mrzText)
+      const mrzFields: Partial<Record<FieldKey, string>> = { ...mrzMain?.fields, ...mrzAlt?.fields }
       const ocrFields = extractFields(text)
 
       const fields = emptyFields()
       const fieldSources: CrewMember['fieldSources'] = {}
       for (const k of FIELD_KEYS) {
-        if (mrz?.fields[k]) {
-          fields[k] = mrz.fields[k]!
+        if (mrzFields[k]) {
+          fields[k] = mrzFields[k]!
           fieldSources[k] = 'mrz'
         } else if (ocrFields[k]) {
           fields[k] = ocrFields[k]!
           fieldSources[k] = 'ocr'
         }
+      }
+
+      // 外籍船员没有中文姓名，申报名单的姓名栏填护照拉丁名
+      if (!fields.name && fields.nameEn && fields.nationality && fields.nationality !== '中国') {
+        fields.name = fields.nameEn
+        fieldSources.name = fieldSources.nameEn
       }
 
       const meaningful = fields.name || fields.docNumber || fields.nameEn
