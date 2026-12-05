@@ -199,15 +199,23 @@ interface LayoutLine {
 function valueLineBelow(
   lines: LayoutLine[],
   labelRe: RegExp,
-  opts: { enRe?: RegExp; allowSameLine?: boolean; skipCaps?: boolean; valueRe?: RegExp } = {},
+  opts: { enRe?: RegExp; allowSameLine?: boolean; skipCaps?: boolean; valueRe?: RegExp; lastLabel?: boolean } = {},
 ): LayoutLine | null {
-  const { enRe, allowSameLine = true, skipCaps = true, valueRe } = opts
+  const { enRe, allowSameLine = true, skipCaps = true, valueRe, lastLabel = false } = opts
   const withBox = lines.filter((l) => l.box) as (LayoutLine & { box: NonNullable<LayoutLine['box']> })[]
+  // 双语标签常被 OCR 劈成同一行的左右两片（"EMPATCAHIR" + "PIACEOEGFRTH"），值在右片正下方；
+  // lastLabel=true 时取同一行最右侧的标签碎片，保证「正下方同列」命中真值而非左列字段
+  const findLabel = (re: RegExp, compact: boolean) => {
+    const hits = withBox.filter((l) => l.text.trim() !== '' && re.test(compact ? l.text.replace(/\s+/g, '') : l.text.toUpperCase()))
+    if (!lastLabel || hits.length < 2) return hits[0]
+    const firstY = hits[0].box.y
+    const sameRow = hits.filter((h) => Math.abs(h.box.y - firstY) < hits[0].box.height * 1.5)
+    return sameRow.sort((a, b) => b.box.x - a.box.x)[0]
+  }
   const compactOf = (s: string) => s.replace(/\s+/g, '')
   const label =
     // 空文本行不参与标签匹配（/$^/ 这类"永不匹配"正则对空串反而成立，会误锚定到空行）
-    withBox.find((l) => l.text.trim() !== '' && labelRe.test(compactOf(l.text))) ??
-    (enRe ? withBox.find((l) => l.text.trim() !== '' && enRe.test(l.text.toUpperCase())) : undefined)
+    findLabel(labelRe, true) ?? (enRe ? findLabel(enRe, false) : undefined)
   if (!label) return null
   // 同一行内标签后还有内容 → 是「标签 值」粘连行（在压缩文本上剥标签，OCR 插入的空格不影响）
   if (allowSameLine) {
@@ -342,39 +350,52 @@ function fixupByLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, string
 }
 
 /**
- * 外国护照（印尼/越南/缅甸等）版式修正：标签为本国语+英语双语且 OCR 误读率高，
- * 用放宽的英文/印尼文/越南文锚点定位，取标签正下方的值。
+ * 外国护照（东南亚专项：印尼/越南/缅甸/泰国/菲律宾等）版式修正：
+ * 标签为本国语+英语双语且 OCR 误读率高，用放宽的多语种锚点定位，取标签正下方的值。
+ * 锚点来自真实误读语料，如：
+ * - 签发日期：DATEOFSSUE / DATEOF ISSLE / TGLPENGELUARA（截断）/ Ngay cap（越南语）
+ * - 出生日期：DATEOF BIRTW / BATEOFRIRFH / ZOAEOFBRTH / TGL LAHIR（印尼语）/ Ngay sinh（越南语）
+ * - 有效期：TGL HABIS BERLAKU（印尼语）/ DATE OFEAPIRC / Ngay hét hạn（越南语）
+ * - 出生地：TEMPAT LAHIR（印尼语，常被读成 EMEPATLAHRI / EMPATCAHIR / XPTaceofbirth）
+ * - 签发机关：KANTOR YANG MENGELUARKAN（印尼语，常被读碎成 NGEISNRKAN 等）
  * 原则：只补空字段——机读区与通用正则已取到的值不覆盖。
  */
 function fixupForeignLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, string>>) {
   // 外国护照的值多为全大写拉丁文（PEMALANG），关掉「全大写=英文标签」的跳过规则
-  const below = (enRe: RegExp, valueRe?: RegExp): string =>
-    valueLineBelow(lines, /(?!)/, { enRe, allowSameLine: false, skipCaps: false, valueRe })?.text.trim() ?? ''
+  const below = (enRe: RegExp, valueRe?: RegExp, lastLabel = false): string =>
+    valueLineBelow(lines, /(?!)/, { enRe, allowSameLine: false, skipCaps: false, valueRe, lastLabel })?.text.trim() ?? ''
   // 日期值形状：23JAN2024 / 16 JUN 2023 / 14/03/2024 / 2024-09-04
   const DATE_VALUE = /(\d{1,2}\s*[.\-/]?\s*[A-Z0-9]{2,4}\s*[.\-/]?\s*\d{2,4}|\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{4}[.\-\/]\d{1,2}[.\-\/]\d{1,2})/i
+  // 「出生地」标签护卫：出生日期/签发日期的锚点不能吃到 PLACE/TEMPAT/EMEPAT/NOI 行
+  const NOT_PLACE = /^(?!.*(PLACE|PIACE|TEMPAT|EMEPAT|EMPAT|NOI))/
 
   if (!out.issueDate) {
-    const v = below(/^(?!.*(PLACE|TEMPAT|NOI)).*((SSUE|ISSLE|ISSE|ISUE|SSLE)\b|PENGEL|NGAY ?CAP)/i, DATE_VALUE)
+    const v = below(new RegExp(NOT_PLACE.source + '.*((SSUE|ISSLE|ISSE|ISUE|SSLE|SSUF)\\b|PENGEL|NGAY ?CAP)', 'i'), DATE_VALUE)
     if (v && asDate(v)) out.issueDate = asDate(v)
   }
   if (!out.expiryDate) {
-    const v = below(/EXP|EXHI|AXPI|BERAKU|HET ?HAN|VALID/i, DATE_VALUE)
+    const v = below(/EXP|EXH|AXP|BERAKU|BERANKU|BERLAKU|HABIS|LHASIS|HET ?HAN|VALID/i, DATE_VALUE)
     if (v && asDate(v)) out.expiryDate = asDate(v)
   }
   if (!out.birthDate) {
-    const v = below(/^(?!.*(PLACE|TEMPAT|NOI)).*(BIRTH|BIRH|BIRFH|LAHIR|SINH)/i, DATE_VALUE)
+    const v = below(new RegExp(NOT_PLACE.source + '.*(BIRTH|BIRH|BIRFH|BIRT\\b|BRTH|SIRTR|RIRFH|LAHIR|LAHTR|SINH)', 'i'), DATE_VALUE)
     if (v && asDate(v)) out.birthDate = asDate(v)
   }
   // 地名/机关值形状：纯拉丁词（PEMALANG、CUC QUAN LY...）；性别值（L/M、P/F）、机读区行、注册号都不符合
   const LATIN_VALUE = /^(?![LMFP]\s*[\/|]?\s*[LMFP]?$)[A-Za-z][A-Za-z\s.'-]{2,40}$/
+  // 值列里可能混入其他字段的标签残片（如有效期标签 TGL HABIS 误读成 LHASIS 落在出生地列下方），
+  // 值必须不像任何字段标签，否则会把邻列标签当值吃掉（p19 出生地→LHASIS 的回归）
+  const LABELISH =
+    /LHASIS|HABIS|BERAKU|BERANKU|BERLAKU|\bEXP|EXH\b|SSUE|ISSLE|ISSE\b|ISUE|SSLE|SSUF|PENGEL|NGAY ?CAP|BIRTH|BIRH|BIRFH|BRTH|SIRTR|RIRFH|LAHIR|LAHTR|SINH|PLACE|PIACE|XPTACE|PTACE|TEMPAT|EMEPAT|EMPAT|NOI|MENGELUARK|NGELUARK|NGEISNRK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH|COQUAN|VALID|HET ?HAN/i
+  const LATIN_NOT_LABEL = new RegExp('^(?!.*' + LABELISH.source + ')' + LATIN_VALUE.source.slice(1), 'i')
 
   if (!out.birthPlace) {
-    const v = below(/PLACE ?OF ?B|PIACE|TEMPAT ?LAH|EMPAT ?CAH|NOI ?SINH/i, LATIN_VALUE)
+    const v = below(/PLACE ?OF ?B|PIACE|XPTACE|PTACE ?OF|LACE ?OF ?B|TEMPAT ?LAH|EMEPAT|EMPAT ?CAH|NOI ?SIN/i, LATIN_NOT_LABEL, true)
     const t = v.replace(/[/|].*$/, '').trim()
     if (t && !/\d/.test(t) && !isLabelLine(t)) out.birthPlace = t
   }
   if (!out.issuingAuthority) {
-    const v = below(/MENGELUARK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH/i, LATIN_VALUE)
+    const v = below(/MENGELUARK|NGELUARK|NGEISNRK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH|COQUAN/i, LATIN_NOT_LABEL)
     if (v && !/\d/.test(v) && !isLabelLine(v)) out.issuingAuthority = v.trim()
   }
 }
