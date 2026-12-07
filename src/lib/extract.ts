@@ -40,7 +40,11 @@ const RULES: Rule[] = [
       /(?:拼音|英文姓名|姓名拼音|Name)[:：\s]*([A-Z][A-Z\s,\/]{2,40})/,
       /\b([A-Z]{2,12}\/[A-Z]{2,20})\b/,
     ],
-    post: (v) => v.replace(/\//g, ' ').replace(/\s+/g, ' ').trim(),
+    // 双语标签带斜杠（"JENIS/TYPE"、"BERLAKU/DATEOFEXPIRY"）会被斜杠规则误抓成姓名，按标签词拒绝
+    post: (v) => {
+      const t = v.replace(/\//g, ' ').replace(/\s+/g, ' ').trim()
+      return /JENIS|TYPE|LENGKAP|FULLNAME|BERLAKU|EXPIRY|DATEOF|KELAMIN|SEX|NAMA|PASPOR|PASSPORT|NEGARA|COUNTRY|WARGA/i.test(t) ? '' : t
+    },
   },
   {
     key: 'gender',

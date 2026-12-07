@@ -1,6 +1,8 @@
 import { createWorker, type Worker } from 'tesseract.js'
 import * as pdfjs from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import j2kFactory from '@cornerstonejs/codec-openjpeg/decodewasmjs'
+import j2kWasmUrl from '@cornerstonejs/codec-openjpeg/decodewasm?url'
 import { parseMrz } from './mrz'
 import { paddleRecognize, type PaddleLine } from './paddle'
 
@@ -83,6 +85,113 @@ function looksLikeMrz(text: string): boolean {
   return /P<[A-Z]/.test(cleaned) || /[A-Z0-9]<{3,}[A-Z0-9]/.test(cleaned)
 }
 
+/* ---------- JPEG2000 兜底解码 ----------
+ * 部分扫描件（CamScanner 等）把页面存成 JPEG2000 码流（/JPXDecode），
+ * pdf.js 的 JPX 解码器对这类原始码流渲染为空白页 → OCR 必然 0 行。
+ * 此时直接从 PDF 字节里抠出码流，用 OpenJPEG WASM 解码成位图再送识别。 */
+
+type J2KModule = {
+  J2KDecoder: new () => {
+    getEncodedBuffer(len: number): Uint8Array
+    getDecodedBuffer(): ArrayBuffer
+    decode(): void
+    getFrameInfo(): { width: number; height: number; bitsPerSample: number; componentCount: number; isSigned: boolean }
+  }
+}
+
+let j2kModule: Promise<J2KModule> | null = null
+
+function getJ2K(): Promise<J2KModule> {
+  if (!j2kModule) {
+    j2kModule = Promise.resolve(
+      (j2kFactory as (opts: { locateFile: () => string }) => Promise<J2KModule>)({ locateFile: () => j2kWasmUrl }),
+    )
+    j2kModule.catch(() => (j2kModule = null))
+  }
+  return j2kModule
+}
+
+/** 在 PDF 原始字节中定位 /JPXDecode 图像流（按 stream...endstream 边界抠取，去重） */
+function extractJpxStreams(buf: ArrayBuffer): Uint8Array[] {
+  const bytes = new Uint8Array(buf)
+  const needle = new TextEncoder().encode('/JPXDecode')
+  const streamKw = new TextEncoder().encode('stream')
+  const endKw = new TextEncoder().encode('endstream')
+  const find = (kw: Uint8Array, from: number, to: number): number => {
+    outer: for (let i = from; i + kw.length <= to; i++) {
+      for (let j = 0; j < kw.length; j++) if (bytes[i + j] !== kw[j]) continue outer
+      return i
+    }
+    return -1
+  }
+  const out: Uint8Array[] = []
+  const seen = new Set<string>()
+  let pos = 0
+  for (;;) {
+    const hit = find(needle, pos, bytes.length)
+    if (hit < 0) break
+    pos = hit + needle.length
+    // 图像字典在 stream 关键字之前；stream 关键字在字典之后不远处
+    const s = find(streamKw, hit, Math.min(hit + 2000, bytes.length))
+    if (s < 0) continue
+    let start = s + streamKw.length
+    if (bytes[start] === 13 && bytes[start + 1] === 10) start += 2
+    else if (bytes[start] === 10 || bytes[start] === 13) start += 1
+    const e = find(endKw, start, bytes.length)
+    if (e < 0) continue
+    let end = e
+    while (end > start && (bytes[end - 1] === 10 || bytes[end - 1] === 13)) end--
+    const data = bytes.slice(start, end)
+    // 码流魔数：jp2 签名盒 0000000C6A502020 / j2k  codestream FF4FFF51
+    const isJp2 = data[0] === 0 && data[1] === 0 && data[2] === 0 && data[3] === 0x0c
+    const isJ2k = data[0] === 0xff && data[1] === 0x4f && data[2] === 0xff && data[3] === 0x51
+    if (!isJp2 && !isJ2k) continue
+    // 同一扫描图常被引用两次（图像+掩码各引一次），按长度+采样哈希去重
+    let h = 0
+    for (let i = 0; i < data.length; i += 4096) h = (h * 31 + data[i]) | 0
+    const key = `${data.length}:${h}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(data)
+  }
+  return out
+}
+
+/** OpenJPEG WASM 解码 JPEG2000 码流为画布；失败返回 null（不阻断主流程） */
+async function decodeJ2K(data: Uint8Array): Promise<HTMLCanvasElement | null> {
+  try {
+    const mod = await getJ2K()
+    const decoder = new mod.J2KDecoder()
+    decoder.getEncodedBuffer(data.length).set(data)
+    decoder.decode()
+    const info = decoder.getFrameInfo()
+    if (info.bitsPerSample !== 8 || info.isSigned) return null
+    const { width: w, height: h, componentCount: nc } = info
+    if (!w || !h || nc < 1 || nc > 4) return null
+    const src = new Uint8Array(decoder.getDecodedBuffer())
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d')!
+    const img = ctx.createImageData(w, h)
+    const d = img.data
+    for (let i = 0, j = 0; i < w * h; i++, j += 4) {
+      if (nc === 1) {
+        d[j] = d[j + 1] = d[j + 2] = src[i]
+      } else {
+        d[j] = src[i * nc]
+        d[j + 1] = src[i * nc + 1]
+        d[j + 2] = src[i * nc + 2]
+      }
+      d[j + 3] = 255
+    }
+    ctx.putImageData(img, 0, 0)
+    return canvas
+  } catch {
+    return null
+  }
+}
+
 /* ---------- 页面处理 ---------- */
 
 /** 生成缩略图（宽 360px JPEG，用于结果表格悬停核对原图；仅存内存不持久化） */
@@ -135,6 +244,75 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
   return { page, text: paddle.text, mrzText, lines: paddle.lines, confidence: paddle.confidence, thumb }
 }
 
+/** 空页救援预处理①：直方图 2%~98% 分位线性拉伸，救回严重过曝发白 / 灰暗的扫描页 */
+function enhanceContrast(src: HTMLCanvasElement): HTMLCanvasElement {
+  const c = document.createElement('canvas')
+  c.width = src.width
+  c.height = src.height
+  const ctx = c.getContext('2d')!
+  ctx.drawImage(src, 0, 0)
+  const img = ctx.getImageData(0, 0, c.width, c.height)
+  const d = img.data
+  const hist = new Array<number>(256).fill(0)
+  for (let i = 0; i < d.length; i += 4) {
+    hist[((d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000) | 0]++
+  }
+  const total = d.length / 4
+  let lo = 0
+  let hi = 255
+  let acc = 0
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i]
+    if (acc > total * 0.02) {
+      lo = i
+      break
+    }
+  }
+  acc = 0
+  for (let i = 255; i >= 0; i--) {
+    acc += hist[i]
+    if (acc > total * 0.02) {
+      hi = i
+      break
+    }
+  }
+  const range = Math.max(hi - lo, 1)
+  const lut = new Uint8Array(256)
+  for (let i = 0; i < 256; i++) lut[i] = Math.min(255, Math.max(0, Math.round(((i - lo) * 255) / range)))
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] = lut[d[i]]
+    d[i + 1] = lut[d[i + 1]]
+    d[i + 2] = lut[d[i + 2]]
+  }
+  ctx.putImageData(img, 0, 0)
+  return c
+}
+
+/** 空页救援预处理②：整页旋转 90°（证件条带竖放时，OCR 检测不到横排文字） */
+function rotate90(src: HTMLCanvasElement, clockwise: boolean): HTMLCanvasElement {
+  const c = document.createElement('canvas')
+  c.width = src.height
+  c.height = src.width
+  const ctx = c.getContext('2d')!
+  ctx.translate(clockwise ? c.width : 0, clockwise ? 0 : c.height)
+  ctx.rotate(clockwise ? Math.PI / 2 : -Math.PI / 2)
+  ctx.drawImage(src, 0, 0)
+  return c
+}
+
+/** 空页救援：对比度增强 + 两个方向旋转各试一次，返回识别行数最多的结果 */
+async function rescueEmptyPage(canvas: HTMLCanvasElement, page: number, prev: OcrPageResult): Promise<OcrPageResult> {
+  statusHook?.(`第 ${page} 页未识别到文字，尝试增强重扫…`)
+  let best = prev
+  const enhanced = enhanceContrast(canvas)
+  for (const variant of [enhanced, rotate90(enhanced, true), rotate90(enhanced, false)]) {
+    const r = await ocrPageCanvas(variant, page)
+    if (r.lines.length > best.lines.length) best = r
+    if (best.lines.length >= 6) break // 已经读出像样内容，不再浪费识别时长
+  }
+  return best
+}
+
 async function ocrImageFile(file: File): Promise<OcrPageResult[]> {
   const bitmap = await createImageBitmap(file)
   try {
@@ -142,7 +320,9 @@ async function ocrImageFile(file: File): Promise<OcrPageResult[]> {
     canvas.width = bitmap.width
     canvas.height = bitmap.height
     canvas.getContext('2d')!.drawImage(bitmap, 0, 0)
-    return [await ocrPageCanvas(canvas, 1)]
+    let r = await ocrPageCanvas(canvas, 1)
+    if (r.lines.length < 2) r = await rescueEmptyPage(canvas, 1, r)
+    return [r]
   } finally {
     bitmap.close()
   }
@@ -150,6 +330,9 @@ async function ocrImageFile(file: File): Promise<OcrPageResult[]> {
 
 async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   const buf = await file.arrayBuffer()
+  // 必须先于 getDocument 抠出 JPEG2000 码流：pdf.js 会 detach（转移）buf，
+  // 之后再读会抛 "Cannot perform Construct on a detached ArrayBuffer"
+  const jpxStreams = extractJpxStreams(buf)
   const task = pdfjs.getDocument({ data: buf })
   const pdf = await task.promise
   const maxPages = Math.min(pdf.numPages, 60)
@@ -172,9 +355,40 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
       }),
     )
   }
-  await task.destroy()
   const pages = await Promise.all(tasks)
-  return pages.sort((a, b) => a.page - b.page)
+  // 空页救援：一页多证拼贴、过曝、竖放 MRZ 条、JPEG2000 渲染空白等首页识别为空的页面。
+  // 先试 JPEG2000 直接解码（pdf.js 对这类码流渲染空白），失败再 4 倍渲染 + 增强 + 旋转
+  const out: OcrPageResult[] = []
+  let jpxHandled = false // 图像流是文件级的，只解码一次，避免每个空页重复识别同一批图
+  for (const r of pages) {
+    if (r.lines.length >= 2) {
+      out.push(r)
+      continue
+    }
+    if (!jpxHandled && jpxStreams.length) {
+      jpxHandled = true
+      statusHook?.(`检测到 JPEG2000 扫描件，正在解码补救…`)
+      let idx = 0
+      for (const stream of jpxStreams) {
+        const canvas = await decodeJ2K(stream)
+        if (!canvas || canvas.width * canvas.height < 100_000) continue
+        idx++
+        let pr = await ocrPageCanvas(canvas, r.page + idx / 100)
+        if (pr.lines.length < 2) pr = await rescueEmptyPage(canvas, pr.page, pr)
+        if (pr.lines.length >= 2) out.push(pr)
+      }
+    }
+    const page = await pdf.getPage(r.page)
+    const viewport = page.getViewport({ scale: 4 })
+    const canvas = document.createElement('canvas')
+    canvas.width = viewport.width
+    canvas.height = viewport.height
+    await page.render({ canvasContext: canvas.getContext('2d')!, viewport, canvas }).promise
+    page.cleanup()
+    out.push(await rescueEmptyPage(canvas, r.page, r))
+  }
+  await task.destroy()
+  return out.sort((a, b) => a.page - b.page)
 }
 
 /** 识别单个文件（图片或 PDF），返回逐页结果 */
@@ -191,3 +405,4 @@ export async function ocrFile(file: File, onStatus?: (msg: string) => void): Pro
 ;(window as unknown as { __ocrFile?: typeof ocrFile }).__ocrFile = ocrFile
 import { extractFields } from './extract'
 ;(window as unknown as { __extract?: typeof extractFields }).__extract = extractFields
+;(window as unknown as { __jpx?: unknown }).__jpx = { extractJpxStreams, decodeJ2K }
