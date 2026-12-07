@@ -386,8 +386,9 @@ function fixupForeignLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, s
   // 值列里可能混入其他字段的标签残片（如有效期标签 TGL HABIS 误读成 LHASIS 落在出生地列下方），
   // 值必须不像任何字段标签，否则会把邻列标签当值吃掉（p19 出生地→LHASIS 的回归）
   const LABELISH =
-    /LHASIS|HABIS|BERAKU|BERANKU|BERLAKU|\bEXP|EXH\b|SSUE|ISSLE|ISSE\b|ISUE|SSLE|SSUF|PENGEL|NGAY ?CAP|BIRTH|BIRH|BIRFH|BRTH|SIRTR|RIRFH|LAHIR|LAHTR|SINH|PLACE|PIACE|XPTACE|PTACE|TEMPAT|EMEPAT|EMPAT|NOI|MENGELUARK|NGELUARK|NGEISNRK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH|COQUAN|VALID|HET ?HAN/i
-  const LATIN_NOT_LABEL = new RegExp('^(?!.*' + LABELISH.source + ')' + LATIN_VALUE.source.slice(1), 'i')
+    /LHASIS|HABIS|BERAKU|BERANKU|BERLAKU|\bEXP|EXH\b|SSUE|ISSLE|ISSE\b|ISUE|SSLE|SSUF|PENGE|NGAY ?CAP|BIRTH|BIRH|BIRFH|BRTH|SIRTR|RIRFH|LAHIR|LAHTR|SINH|SEX|KELAMIN|PLACE|PIACE|XPTACE|PTACE|TEMPAT|EMEPAT|EMPAT|NOI ?SIN|NOREG|MENGELUARK|NGELUARK|NGEISNRK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH|COQUAN|VALID|HET ?HAN/i
+  // 注意：否定预查必须把整个分支组包起来 (?!.*(?:A|B))，写成 (?!.*A|B) 时 .* 只绑第一个分支，其余分支退化成「行首匹配」而失效
+  const LATIN_NOT_LABEL = new RegExp('^(?!.*(?:' + LABELISH.source + '))' + LATIN_VALUE.source.slice(1), 'i')
 
   if (!out.birthPlace) {
     const v = below(/PLACE ?OF ?B|PIACE|XPTACE|PTACE ?OF|LACE ?OF ?B|TEMPAT ?LAH|EMEPAT|EMPAT ?CAH|NOI ?SIN/i, LATIN_NOT_LABEL, true)
@@ -397,6 +398,75 @@ function fixupForeignLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, s
   if (!out.issuingAuthority) {
     const v = below(/MENGELUARK|NGELUARK|NGEISNRK|KANTOR|SSUNGOFF|SSIING|ISSUING|AUTH|COQUAN/i, LATIN_NOT_LABEL)
     if (v && !/\d/.test(v) && !isLabelLine(v)) out.issuingAuthority = v.trim()
+  }
+
+  /* ---------- 几何兜底：东南亚护照字段网格固定，不依赖标签文字（标签可能整行读烂） ----------
+   * 印尼/马来网格（实测 11 页一致）：出生日期 | 性别 | 出生地 同一行三栏；
+   * 下一行 签发日期 | 有效期；最底行 注册号 | 签发机关（右栏最低拉丁值）。
+   * 越南网格：出生地在出生日期值正下方同列；签发机关在页首 ISSUING AUTHORITY 下（锚点已覆盖）。
+   * 行定位基准日期取自机读区（最可靠），机读区不可用时退回锚点已取到的日期。 */
+  const geo = lines.filter((l) => l.box) as (LayoutLine & { box: NonNullable<LayoutLine['box']> })[]
+  if (geo.length && (!out.birthPlace || !out.issuingAuthority)) {
+    const yc = (l: (typeof geo)[number]) => l.box.y + l.box.height / 2
+    const pageW = Math.max(...geo.map((l) => l.box.x + l.box.width))
+    // 机读区第二行：国籍码(3字母) + 出生日期(6位) + 校验位 + 性别 + 有效期(6位)
+    const mrzLine = geo.map((l) => l.text.replace(/\s/g, '')).find((t) => /[A-Z]{3}\d{6}\d[MF<]\d{6}/.test(t))
+    const mm = mrzLine?.match(/[A-Z]{3}(\d{6})\d[MF<](\d{6})/)
+    const ymd6 = (s: string, isBirth: boolean) => {
+      const yy = +s.slice(0, 2)
+      // 出生日期按 25 年阈值猜世纪（船员 1960s-2000s），有效期必为未来年份
+      const yyyy = isBirth ? (yy > 25 ? 1900 + yy : 2000 + yy) : yy > 50 ? 1900 + yy : 2000 + yy
+      return `${yyyy}-${s.slice(2, 4)}-${s.slice(4, 6)}`
+    }
+    const birthYmd = out.birthDate ?? (mm ? ymd6(mm[1], true) : undefined)
+    const expiryYmd = out.expiryDate ?? (mm ? ymd6(mm[2], false) : undefined)
+    const dateLineOf = (ymd?: string) =>
+      ymd ? geo.filter((l) => DATE_VALUE.test(l.text)).find((l) => asDate(l.text) === ymd) : undefined
+    const latinOk = (t: string) => LATIN_NOT_LABEL.test(t.trim()) && !/\d/.test(t) && !isLabelLine(t)
+
+    if (!out.birthPlace) {
+      const bv = dateLineOf(birthYmd)
+      if (bv) {
+        // 印尼网格：出生地 = 出生日期值同一行、右栏（>82% 页宽，实测出生/签发地值列在 0.85-0.94，
+        // 性别标签残片在 0.6-0.8）最靠左的拉丁值
+        const row = geo
+          .filter(
+            (l) =>
+              l !== bv &&
+              // 值行只允许轻微偏上（基线抖动）；明显在出生日期值上方的是标签行碎片
+              yc(l) - yc(bv) > -bv.box.height * 0.6 &&
+              yc(l) - yc(bv) < bv.box.height * 1.3 &&
+              l.box.x > bv.box.x + bv.box.width * 0.5 &&
+              l.box.x + l.box.width / 2 > pageW * 0.82 &&
+              latinOk(l.text),
+          )
+          .sort((a, b) => a.box.x - b.box.x)[0]
+        // 越南网格：出生地 = 出生日期值正下方同列的第一个拉丁值
+        const col = geo
+          .filter((l) => yc(l) > yc(bv) + bv.box.height && Math.abs(l.box.x - bv.box.x) < Math.max(bv.box.width * 0.6, 50) && latinOk(l.text))
+          .sort((a, b) => yc(a) - yc(b))[0]
+        const v = (row ?? col)?.text.trim()
+        if (v) out.birthPlace = v
+      }
+    }
+    if (!out.issuingAuthority) {
+      // 印尼网格：签发机关 = 有效期值行以下、页面右栏（>62% 页宽）最低的拉丁值；
+      // 距离上限 6 倍行高，防止吃到页脚国名等游离文本
+      const anchor = dateLineOf(expiryYmd) ?? dateLineOf(out.issueDate)
+      if (anchor) {
+        const v = geo
+          .filter(
+            (l) =>
+              l.box.x + l.box.width / 2 > pageW * 0.62 &&
+              yc(l) > yc(anchor) + anchor.box.height * 0.5 &&
+              yc(l) < yc(anchor) + anchor.box.height * 6 &&
+              !l.text.includes('<') &&
+              latinOk(l.text),
+          )
+          .sort((a, b) => yc(b) - yc(a))[0]
+        if (v) out.issuingAuthority = v.text.trim()
+      }
+    }
   }
 }
 
