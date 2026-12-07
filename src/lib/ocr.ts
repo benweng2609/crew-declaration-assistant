@@ -65,11 +65,34 @@ function cropCanvas(canvas: HTMLCanvasElement, x: number, y: number, w: number, 
   return out
 }
 
-/** 底部 1/4 区域识别机读区（字符白名单）；磨损机读区 PaddleOCR 与 Tesseract 各有胜负 */
+/** 底部机读区识别（字符白名单）；先去掉扫描件白边，避免小图的机读区落出裁剪范围 */
 async function ocrMrzZone(canvas: HTMLCanvasElement, langs: string[] = ['eng']): Promise<string> {
   const worker = await getWorker(langs, langs.length > 1 ? 'mixed' : 'eng')
-  const h = Math.round(canvas.height * 0.25)
-  const crop = cropCanvas(canvas, 0, canvas.height - h, canvas.width, h)
+  const ctx = canvas.getContext('2d')!
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+  const ink = (x: number, y: number) => {
+    const i = (y * canvas.width + x) * 4
+    return pixels[i] + pixels[i + 1] + pixels[i + 2] < 690
+  }
+  let left = 0
+  let right = canvas.width - 1
+  let bottom = canvas.height - 1
+  const rowHasInk = (y: number) => {
+    let n = 0
+    for (let x = 0; x < canvas.width; x += 8) if (ink(x, y)) n++
+    return n > canvas.width / 800
+  }
+  const colHasInk = (x: number) => {
+    let n = 0
+    for (let y = 0; y < canvas.height; y += 8) if (ink(x, y)) n++
+    return n > canvas.height / 800
+  }
+  while (bottom > canvas.height * 0.5 && !rowHasInk(bottom)) bottom--
+  while (left < canvas.width * 0.3 && !colHasInk(left)) left++
+  while (right > canvas.width * 0.7 && !colHasInk(right)) right--
+  const w = right - left + 1
+  const h = Math.round(bottom * 0.3)
+  const crop = enhanceContrast(cropCanvas(canvas, left, bottom - h + 1, w, h))
   await worker.setParameters({ tessedit_char_whitelist: MRZ_WHITELIST })
   try {
     const res = await worker.recognize(crop)
@@ -217,10 +240,10 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
   const mrzScore = (m: ReturnType<typeof parseMrz>) =>
     (m ? Object.keys(m.fields).length + (m.checksOk ? 100 : 0) : -1) + (m?.fields.nameEn ? 10 : 0)
   let mrz = parseMrz(paddle.text)
-  if (!mrz?.checksOk && looksLikeMrz(paddle.text)) {
+  if (!mrz?.checksOk && (looksLikeMrz(paddle.text) || /PASPOR|PASSPORT|REPUBLI[KC]/i.test(paddle.text))) {
     try {
       const zone = await ocrMrzZone(canvas)
-      const zoneMrz = parseMrz(zone)
+      const zoneMrz = parseMrz(`${paddle.text}\n${zone}`)
       if (mrzScore(zoneMrz) > mrzScore(mrz)) {
         mrzText = zone
         mrz = zoneMrz
@@ -412,4 +435,8 @@ export async function ocrFile(file: File, onStatus?: (msg: string) => void): Pro
 ;(window as unknown as { __ocrFile?: typeof ocrFile }).__ocrFile = ocrFile
 import { extractFields } from './extract'
 ;(window as unknown as { __extract?: typeof extractFields }).__extract = extractFields
+import { normalizeDate } from './types'
+;(window as unknown as { __normalizeDate?: typeof normalizeDate }).__normalizeDate = normalizeDate
+;(window as unknown as { __mrz?: typeof parseMrz }).__mrz = parseMrz
+;(window as unknown as { __mrzZone?: typeof ocrMrzZone }).__mrzZone = ocrMrzZone
 ;(window as unknown as { __jpx?: unknown }).__jpx = { extractJpxStreams, decodeJ2K }

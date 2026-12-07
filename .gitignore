@@ -29,3 +29,6 @@ dist-ssr
 
 # Tesseract 语言包（本地测试缓存，勿提交）
 *.traineddata
+
+# 回归测试数据（真实证件 PII，永不提交）
+eval/

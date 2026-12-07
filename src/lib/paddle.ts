@@ -45,8 +45,44 @@ const MODEL_FILES = {
 
 const MODEL_TOTAL_MB = 22
 
-/** 带进度与超时的模型下载（SDK 自带拉取无进度、单文件最长卡 15 分钟，不可用） */
+/** 回归评测钩子：评测脚本可在首次加载前注入自建模型源（如 v6 对比测试），不影响正常用户 */
+interface ModelOverride {
+  bases: string[]
+  files: { detection: string; recognition: string; charactersDictionary: string }
+}
+function modelOverride(): ModelOverride | undefined {
+  const w = (window as unknown as { __PADDLE_MODEL_OVERRIDE?: ModelOverride }).__PADDLE_MODEL_OVERRIDE
+  if (w) return w
+  // 页面加载即预热，注入可能晚于预热：同时支持 localStorage 标记（reload 后仍生效，仅本机评测用）
+  try {
+    const tag = localStorage.getItem('paddle-eval-models')
+    if (tag === 'v6' || tag === 'v6m') {
+      const dir = tag === 'v6' ? '/models-v6' : '/models-v6m'
+      return {
+        bases: [''],
+        files: { detection: `${dir}/det.onnx`, recognition: `${dir}/rec.onnx`, charactersDictionary: '/models-v6/dict.txt' },
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return undefined
+}
+
+/** 带进度与超时的模型下载；完整下载后写入持久缓存，第二次打开无需重新联网 */
 async function fetchModel(url: string, onBytes: (n: number) => void, timeoutMs = 180_000): Promise<ArrayBuffer> {
+  const persistent = !modelOverride() && url.startsWith('https://') && 'caches' in window
+  if (persistent) {
+    try {
+      const cached = await (await caches.open('crew-ocr-v5')).match(url)
+      if (cached) {
+        statusHook?.('正在从本机缓存加载识别模型…')
+        return await cached.arrayBuffer()
+      }
+    } catch {
+      /* Cache Storage 不可用时退回普通下载 */
+    }
+  }
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), referrerPolicy: 'no-referrer' })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   if (!res.body) return res.arrayBuffer()
@@ -66,12 +102,22 @@ async function fetchModel(url: string, onBytes: (n: number) => void, timeoutMs =
     out.set(c, o)
     o += c.length
   }
+  if (persistent) {
+    try {
+      await (await caches.open('crew-ocr-v5')).put(url, new Response(out.slice().buffer))
+    } catch {
+      /* 存储配额不足不影响本次识别 */
+    }
+  }
   return out.buffer
 }
 
 async function loadModelBuffers(): Promise<{ detection: ArrayBuffer; recognition: ArrayBuffer; charactersDictionary: ArrayBuffer }> {
+  const override = modelOverride()
+  const bases = override?.bases ?? MODEL_BASES
+  const files = override?.files ?? MODEL_FILES
   let lastErr: unknown
-  for (const base of MODEL_BASES) {
+  for (const base of bases) {
     let got = 0
     let lastReport = 0
     const onBytes = (n: number) => {
@@ -84,9 +130,9 @@ async function loadModelBuffers(): Promise<{ detection: ArrayBuffer; recognition
     try {
       statusHook?.(`正在下载识别模型（共约 ${MODEL_TOTAL_MB} MB，仅首次）…`)
       const [detection, recognition, charactersDictionary] = await Promise.all([
-        fetchModel(base + MODEL_FILES.detection, onBytes),
-        fetchModel(base + MODEL_FILES.recognition, onBytes),
-        fetchModel(base + MODEL_FILES.charactersDictionary, onBytes),
+        fetchModel(base + files.detection, onBytes),
+        fetchModel(base + files.recognition, onBytes),
+        fetchModel(base + files.charactersDictionary, onBytes),
       ])
       return { detection, recognition, charactersDictionary }
     } catch (e) {

@@ -48,6 +48,8 @@ function cleanMrzLine(line: string): string {
     .replace(/\s+/g, '')
     .replace(/[«‹〈<]/g, '<')
     .replace(/[|]/g, '<')
+    .replace(/<[A-Z]</g, '<<') // Tesseract 常把姓名分隔符 << 读成 <S< / <K<
+    .replace(/L{3,}/g, (m) => '<'.repeat(m.length)) // 行尾填充符常被读成连续 L
 }
 
 /** OCR 常见形近字符（机读区校验位不通过时逐个尝试替换） */
@@ -91,10 +93,16 @@ export function parseMrz(text: string): MrzResult | null {
     .filter((l) => l.length >= 28 && l.length <= 50)
 
   let fallback: MrzResult | null = null
+  const visualDocs = text.toUpperCase().match(/\b(?=[A-Z0-9]{7,12}\b)(?=[A-Z0-9]*\d)[A-Z0-9]+\b/g) ?? []
 
   for (let i = 0; i < lines.length - 1; i++) {
     const l1 = lines[i]
-    const l2 = lines[i + 1]
+    let l2 = lines[i + 1]
+    // 扫描件左侧反光会吃掉证件号首字符，后续字段全部左移。仅在视读区证件号与其余字符完全吻合时补回，不猜字符。
+    if (/^[A-Z0-9<]{9}[A-Z]{3}\d{6}/.test(l2)) {
+      const doc = visualDocs.find((d) => l2.startsWith(d.slice(1)))
+      if (doc) l2 = doc + l2.slice(doc.length - 1)
+    }
     // 第一行以证件类型字母开头（P 普通护照 / S 海员证，含 PS/PM/PO）；
     // 台胞证底部的英文标语（THIS CARD…）恰好 T 开头也带长数字串，收紧到 P/S 防止误当机读区
     if (!/^[PS][A-Z<][A-Z]{3}/.test(l1)) continue

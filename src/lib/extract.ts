@@ -410,7 +410,7 @@ function fixupForeignLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, s
    * 越南网格：出生地在出生日期值正下方同列；签发机关在页首 ISSUING AUTHORITY 下（锚点已覆盖）。
    * 行定位基准日期取自机读区（最可靠），机读区不可用时退回锚点已取到的日期。 */
   const geo = lines.filter((l) => l.box) as (LayoutLine & { box: NonNullable<LayoutLine['box']> })[]
-  if (geo.length && (!out.birthPlace || !out.issuingAuthority)) {
+  if (geo.length && (!out.birthPlace || !out.issuingAuthority || !out.issueDate)) {
     const yc = (l: (typeof geo)[number]) => l.box.y + l.box.height / 2
     const pageW = Math.max(...geo.map((l) => l.box.x + l.box.width))
     // 机读区第二行：国籍码(3字母) + 出生日期(6位) + 校验位 + 性别 + 有效期(6位)
@@ -422,11 +422,37 @@ function fixupForeignLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, s
       const yyyy = isBirth ? (yy > 25 ? 1900 + yy : 2000 + yy) : yy > 50 ? 1900 + yy : 2000 + yy
       return `${yyyy}-${s.slice(2, 4)}-${s.slice(4, 6)}`
     }
-    const birthYmd = out.birthDate ?? (mm ? ymd6(mm[1], true) : undefined)
-    const expiryYmd = out.expiryDate ?? (mm ? ymd6(mm[2], false) : undefined)
+    const visualDates = geo.filter((l) => asDate(l.text)).sort((a, b) => yc(a) - yc(b))
+    // 小图可能只读到第一行 MRZ：出生地取首行日期；有效期取最晚日期，避免同一行基线抖动影响排序
+    const birthYmd = out.birthDate ?? (mm ? ymd6(mm[1], true) : visualDates[0] ? asDate(visualDates[0].text) : undefined)
+    const visualYmd = visualDates.map((l) => asDate(l.text)).filter(Boolean).sort()
+    const expiryYmd = out.expiryDate ?? (mm ? ymd6(mm[2], false) : visualYmd[visualYmd.length - 1])
     const dateLineOf = (ymd?: string) =>
       ymd ? geo.filter((l) => DATE_VALUE.test(l.text)).find((l) => asDate(l.text) === ymd) : undefined
     const latinOk = (t: string) => LATIN_NOT_LABEL.test(t.trim()) && !/\d/.test(t) && !isLabelLine(t)
+
+    // 印尼护照的签发日期与有效期固定同一行；即使标签整行漏读，也能凭 MRZ 有效期定位左栏签发日期
+    if (!out.issueDate && expiryYmd) {
+      const paired = geo
+        .map((l) => l.text.match(/\d{1,2}\s*[A-Z]{3}\s*\d{4}/gi))
+        .find((d) => d?.length === 2 && asDate(d[1]) === expiryYmd)
+      if (paired) out.issueDate = asDate(paired[0])
+      const ev = dateLineOf(expiryYmd)
+      const issue = ev && geo
+        .filter((l) => l.box.x + l.box.width < ev.box.x && Math.abs(yc(l) - yc(ev)) < ev.box.height && asDate(l.text))
+        .sort((a, b) => b.box.x - a.box.x)[0]
+      if (issue) out.issueDate = asDate(issue.text)
+    }
+
+    // 小图会被检测器合并成整行，坐标分栏失效；仅按印尼护照固定的值序列拆分，不猜缺失值
+    if (!out.birthPlace) {
+      const m = geo.map((l) => l.text.match(/\d{1,2}\s*[A-Z]{3}\s*\d{4}\s+[LMFP]\s*[\/|]\s*[LMFP]\s+([A-Z][A-Z ]{1,30})/i)).find(Boolean)
+      if (m) out.birthPlace = m[1].trim()
+    }
+    if (!out.issuingAuthority) {
+      const m = geo.map((l) => l.text.match(/\b1A[A-Z0-9-]{6,}\s+([A-Z][A-Z ]{2,30})/i)).find(Boolean)
+      if (m) out.issuingAuthority = m[1].trim()
+    }
 
     if (!out.birthPlace) {
       const bv = dateLineOf(birthYmd)
