@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Maximize, RotateCcw, RotateCw, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { GripHorizontal, Maximize, RotateCcw, RotateCw, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 /**
- * 全屏原图查看器：滚轮 / 按钮缩放、拖拽平移、90° 旋转（侧躺扫描件转正后逐字核对）。
- * ESC 或右上角按钮关闭（刻意不做点击遮罩关闭，避免拖拽后误关）。
+ * 悬浮原图核对窗（非模态）：不遮挡名单，可拖到屏幕任意位置与表格并排对照，后方页面照常滚动编辑。
+ * 标题栏拖拽移动 · 右下角拉伸改大小 · 滚轮/按钮缩放 · 图片区拖拽平移 · 90° 旋转（侧躺扫描件转正）· ESC 关闭
  */
 export function ImageViewer({ src, caption, onClose }: { src: string; caption?: string; onClose: () => void }) {
   const [scale, setScale] = useState(1)
   const [rotation, setRotation] = useState(0)
   const [pos, setPos] = useState({ x: 0, y: 0 })
-  const [dragging, setDragging] = useState(false)
+  const [win, setWin] = useState(() => ({ x: Math.max(12, window.innerWidth - 560 - 24), y: 72 }))
+  const [panning, setPanning] = useState(false)
   const stageRef = useRef<HTMLDivElement>(null)
-  const dragRef = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null)
+  const panRef = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null)
+  const moveRef = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null)
 
   const zoom = useCallback((factor: number) => {
     setScale((s) => Math.min(8, Math.max(0.3, Math.round(s * factor * 100) / 100)))
@@ -32,7 +34,7 @@ export function ImageViewer({ src, caption, onClose }: { src: string; caption?: 
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  // React 的 wheel 合成事件是 passive 无法 preventDefault（页面会跟着滚），改挂原生监听
+  // React 的 wheel 合成事件是 passive 无法 preventDefault，改挂原生监听
   useEffect(() => {
     const el = stageRef.current
     if (!el) return
@@ -44,53 +46,79 @@ export function ImageViewer({ src, caption, onClose }: { src: string; caption?: 
     return () => el.removeEventListener('wheel', onWheel)
   }, [zoom])
 
-  const btn =
-    'rounded-md p-2 text-white/80 transition-colors hover:bg-white/15 hover:text-white'
+  const btn = 'rounded p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
 
   return (
-    <div className="fixed inset-0 z-[100] flex flex-col bg-black/85 backdrop-blur-sm">
-      <div className="flex items-center gap-1 px-3 py-2">
-        <span className="mr-auto truncate text-xs text-white/70">{caption ?? '原图核对'}</span>
-        <span className="mr-1 font-mono text-xs text-white/60">{Math.round(scale * 100)}%</span>
-        <button type="button" className={btn} onClick={() => zoom(1.25)} title="放大" aria-label="放大">
-          <ZoomIn className="h-4 w-4" />
-        </button>
-        <button type="button" className={btn} onClick={() => zoom(1 / 1.25)} title="缩小" aria-label="缩小">
-          <ZoomOut className="h-4 w-4" />
-        </button>
-        <button type="button" className={btn} onClick={() => rotate(-90)} title="向左旋转 90°" aria-label="向左旋转">
-          <RotateCcw className="h-4 w-4" />
-        </button>
-        <button type="button" className={btn} onClick={() => rotate(90)} title="向右旋转 90°" aria-label="向右旋转">
-          <RotateCw className="h-4 w-4" />
-        </button>
-        <button type="button" className={btn} onClick={reset} title="复位视图" aria-label="复位视图">
-          <Maximize className="h-4 w-4" />
-        </button>
-        <button type="button" className={btn} onClick={onClose} title="关闭（ESC）" aria-label="关闭">
-          <X className="h-4 w-4" />
-        </button>
-      </div>
+    <div
+      className="fixed z-[100] flex h-[72vh] w-[560px] min-w-[320px] max-w-[92vw] min-h-[240px] resize flex-col overflow-hidden rounded-lg border bg-card shadow-2xl"
+      style={{ left: win.x, top: win.y }}
+    >
+      {/* 标题栏：按住拖动整个窗口 */}
       <div
-        ref={stageRef}
-        className={cn('flex flex-1 touch-none items-center justify-center overflow-hidden', dragging ? 'cursor-grabbing' : 'cursor-grab')}
+        className="flex cursor-move select-none items-center gap-0.5 border-b bg-muted/60 px-2 py-1"
         onPointerDown={(e) => {
-          dragRef.current = { px: e.clientX, py: e.clientY, ox: pos.x, oy: pos.y }
-          setDragging(true)
+          if ((e.target as HTMLElement).closest('button')) return
+          moveRef.current = { px: e.clientX, py: e.clientY, ox: win.x, oy: win.y }
           e.currentTarget.setPointerCapture(e.pointerId)
         }}
         onPointerMove={(e) => {
-          const d = dragRef.current
+          const d = moveRef.current
+          if (!d) return
+          setWin({
+            x: Math.min(Math.max(d.ox + e.clientX - d.px, -420), window.innerWidth - 120),
+            y: Math.min(Math.max(d.oy + e.clientY - d.py, 0), window.innerHeight - 60),
+          })
+        }}
+        onPointerUp={() => (moveRef.current = null)}
+        onPointerCancel={() => (moveRef.current = null)}
+      >
+        <GripHorizontal className="mr-1 h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
+        <span className="mr-auto truncate text-xs text-muted-foreground">{caption ?? '原图核对'}</span>
+        <span className="mr-0.5 font-mono text-[11px] text-muted-foreground/70">{Math.round(scale * 100)}%</span>
+        <button type="button" className={btn} onClick={() => zoom(1.25)} title="放大" aria-label="放大">
+          <ZoomIn className="h-3.5 w-3.5" />
+        </button>
+        <button type="button" className={btn} onClick={() => zoom(1 / 1.25)} title="缩小" aria-label="缩小">
+          <ZoomOut className="h-3.5 w-3.5" />
+        </button>
+        <button type="button" className={btn} onClick={() => rotate(-90)} title="向左旋转 90°" aria-label="向左旋转">
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
+        <button type="button" className={btn} onClick={() => rotate(90)} title="向右旋转 90°" aria-label="向右旋转">
+          <RotateCw className="h-3.5 w-3.5" />
+        </button>
+        <button type="button" className={btn} onClick={reset} title="复位视图" aria-label="复位视图">
+          <Maximize className="h-3.5 w-3.5" />
+        </button>
+        <button type="button" className={btn} onClick={onClose} title="关闭（ESC）" aria-label="关闭">
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {/* 图片区：滚轮缩放，按住拖拽平移 */}
+      <div
+        ref={stageRef}
+        title="滚轮缩放 · 拖拽平移"
+        className={cn(
+          'flex flex-1 touch-none items-center justify-center overflow-hidden bg-neutral-950',
+          panning ? 'cursor-grabbing' : 'cursor-grab',
+        )}
+        onPointerDown={(e) => {
+          panRef.current = { px: e.clientX, py: e.clientY, ox: pos.x, oy: pos.y }
+          setPanning(true)
+          e.currentTarget.setPointerCapture(e.pointerId)
+        }}
+        onPointerMove={(e) => {
+          const d = panRef.current
           if (!d) return
           setPos({ x: d.ox + e.clientX - d.px, y: d.oy + e.clientY - d.py })
         }}
         onPointerUp={() => {
-          dragRef.current = null
-          setDragging(false)
+          panRef.current = null
+          setPanning(false)
         }}
         onPointerCancel={() => {
-          dragRef.current = null
-          setDragging(false)
+          panRef.current = null
+          setPanning(false)
         }}
       >
         <img
@@ -101,7 +129,6 @@ export function ImageViewer({ src, caption, onClose }: { src: string; caption?: 
           style={{ transform: `translate(${pos.x}px, ${pos.y}px) rotate(${rotation}deg) scale(${scale})` }}
         />
       </div>
-      <p className="pb-2 text-center text-[11px] text-white/50">滚轮缩放 · 拖拽平移 · 可旋转 90° 核对侧躺扫描件 · ESC 关闭</p>
     </div>
   )
 }
