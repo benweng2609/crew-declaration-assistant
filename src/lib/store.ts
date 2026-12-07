@@ -135,6 +135,44 @@ export function removeCrewMember(id: string) {
   emit()
 }
 
+/* ---------- 待补录页（仅内存，不持久化）：文件中未识别出人员的页面，提示人工核对补录 ---------- */
+
+export interface UnresolvedPage {
+  id: string
+  fileName: string
+  /** 页码（JPEG2000 伪页带小数，展示时取整） */
+  page: number
+  /** 页面大图 dataURL */
+  image: string
+}
+
+let unresolvedPages: UnresolvedPage[] = []
+
+export function getUnresolvedPages(): UnresolvedPage[] {
+  return unresolvedPages
+}
+
+export function addUnresolvedPages(pages: UnresolvedPage[]) {
+  if (pages.length === 0) return
+  unresolvedPages = [...unresolvedPages, ...pages]
+  emit()
+}
+
+export function removeUnresolvedPage(id: string) {
+  unresolvedPages = unresolvedPages.filter((p) => p.id !== id)
+  emit()
+}
+
+export function clearUnresolvedPages() {
+  if (unresolvedPages.length === 0) return
+  unresolvedPages = []
+  emit()
+}
+
+export function useUnresolvedPages(): UnresolvedPage[] {
+  return useSyncExternalStore(subscribeCrew, getUnresolvedPages)
+}
+
 /* ---------- 识别页缩略图（仅内存，不持久化；页面刷新后丢失） ---------- */
 
 const thumbs = new Map<string, string>()

@@ -1,13 +1,25 @@
 import { useCallback, useRef, useState } from 'react'
-import { Download, FileImage, Loader2, Plus, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react'
+import { AlertTriangle, Download, FileImage, Loader2, Plus, RotateCcw, ShieldCheck, Trash2, UserPlus } from 'lucide-react'
 import { toast } from 'sonner'
 import { FileDrop } from '@/components/FileDrop'
 import { CrewTable } from '@/components/CrewTable'
 import { StatusChip } from '@/components/StatusChip'
+import { ImageViewer } from '@/components/ImageViewer'
 import { Button } from '@/components/ui/button'
 import { parseMrz } from '@/lib/mrz'
 import { extractFields } from '@/lib/extract'
-import { addCrew, mergeCrew, setCrew, setMemberThumb, useCrew } from '@/lib/store'
+import {
+  addCrew,
+  addUnresolvedPages,
+  clearUnresolvedPages,
+  mergeCrew,
+  removeUnresolvedPage,
+  setCrew,
+  setMemberThumb,
+  useCrew,
+  useUnresolvedPages,
+  type UnresolvedPage,
+} from '@/lib/store'
 import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember, type FieldKey } from '@/lib/types'
 import { exportWorkbook } from '@/lib/excel'
 import { cn } from '@/lib/utils'
@@ -21,13 +33,24 @@ interface QueueItem {
 
 export function OcrSection() {
   const crew = useCrew()
+  const unresolvedPages = useUnresolvedPages()
   const [queue, setQueue] = useState<QueueItem[]>([])
+  const [viewer, setViewer] = useState<{ src: string; caption: string } | null>(null)
   const processingRef = useRef(false)
 
   const patchQueue = (id: string, patch: Partial<QueueItem>) =>
     setQueue((q) => q.map((it) => (it.id === id ? { ...it, ...patch } : it)))
 
-  const recognizeOne = async (item: QueueItem): Promise<CrewMember[]> => {
+  /** 手工补录：为未识别页新建空白行并挂上原图，人工对照填写 */
+  const reenterPage = (p: UnresolvedPage) => {
+    const member = createCrewMember({ source: `${p.fileName} · 第${Math.floor(p.page)}页（手工补录）` })
+    addCrew([member])
+    setMemberThumb(member.id, p.image)
+    removeUnresolvedPage(p.id)
+    toast.success('已添加空白行，请对照原图填写（点击该行来源列可放大原图）')
+  }
+
+  const recognizeOne = async (item: QueueItem): Promise<{ members: CrewMember[]; unresolved: UnresolvedPage[] }> => {
     // 懒加载识别引擎：github.io 国内访问不稳定，失败时递增间隔重试 4 次
     let ocrModule: typeof import('@/lib/ocr') | null = null
     let lastErr: unknown
@@ -43,9 +66,13 @@ export function OcrSection() {
     if (!ocrModule) throw lastErr
     const pages = await ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
     const members: CrewMember[] = []
+    const emptyPages: typeof pages = []
     for (const page of pages) {
       const text = page.text
-      if (!text.trim() && !page.mrzText.trim()) continue
+      if (!text.trim() && !page.mrzText.trim()) {
+        emptyPages.push(page)
+        continue
+      }
 
       // 主文本 MRZ 校验位全对才直接采用；否则与机读区兜底识别结果按字段合并（兜底识别优先）
       const mrzMain = parseMrz(text)
@@ -86,17 +113,22 @@ export function OcrSection() {
       }
 
       const meaningful = fields.name || fields.docNumber || fields.nameEn
-      if (!meaningful && members.length > 0) {
-        // 本页没有提取到关键信息（可能是证书背面/附加页），把空白字段补到上一条
-        const prev = members[members.length - 1]
-        for (const k of FIELD_KEYS) {
-          if (!prev.fields[k] && fields[k]) {
-            prev.fields[k] = fields[k]
-            prev.fieldSources[k] = fieldSources[k]
-            if (lowConf[k]) prev.lowConf = { ...prev.lowConf, [k]: true }
+      if (!meaningful) {
+        if (members.length > 0) {
+          // 本页没有提取到关键信息（可能是证书背面/附加页），把空白字段补到上一条
+          const prev = members[members.length - 1]
+          for (const k of FIELD_KEYS) {
+            if (!prev.fields[k] && fields[k]) {
+              prev.fields[k] = fields[k]
+              prev.fieldSources[k] = fieldSources[k]
+              if (lowConf[k]) prev.lowConf = { ...prev.lowConf, [k]: true }
+            }
           }
+          prev.confidence = calcConfidence(prev.fields)
+        } else {
+          // 有文字但提不出任何人（版面过差/严重过曝），且前面还没有人可挂靠
+          emptyPages.push(page)
         }
-        prev.confidence = calcConfidence(prev.fields)
         continue
       }
 
@@ -111,7 +143,18 @@ export function OcrSection() {
       if (page.thumb) setMemberThumb(member.id, page.thumb)
       members.push(member)
     }
-    return members
+    // 待补录判定：多人拼贴文件（识出 ≥2 人）里没产出人的页面，或整份文件一无所获——列入待补录提示；
+    // 单人证件文件（恰识出 1 人）的空白背面/附加页属正常，不打扰
+    const unresolved: UnresolvedPage[] =
+      members.length === 1
+        ? []
+        : emptyPages.map((page) => ({
+            id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            fileName: item.file.name,
+            page: page.page,
+            image: page.thumb,
+          }))
+    return { members, unresolved }
   }
 
   const processQueue = useCallback(async (items: QueueItem[]) => {
@@ -120,12 +163,17 @@ export function OcrSection() {
     let totalAdded = 0
     let totalMerged = 0
     let totalFailed = 0
+    let totalUnresolved = 0
     // 多文件并行：识别引擎池在 ocr 层限流（2~4 个 worker），这里全部同时启动
     await Promise.all(
       items.map(async (item) => {
         patchQueue(item.id, { status: 'processing', message: '识别中…' })
         try {
-          const members = await recognizeOne(item)
+          const { members, unresolved } = await recognizeOne(item)
+          if (unresolved.length > 0) {
+            addUnresolvedPages(unresolved)
+            totalUnresolved += unresolved.length
+          }
           if (members.length > 0) {
             const { added, merged } = mergeCrew(members)
             totalAdded += added
@@ -133,11 +181,14 @@ export function OcrSection() {
             const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
             patchQueue(item.id, {
               status: 'done',
-              message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}`,
+              message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页待补录` : ''}`,
             })
           } else {
             totalFailed++
-            patchQueue(item.id, { status: 'error', message: '未提取到有效信息，请检查图片清晰度' })
+            patchQueue(item.id, {
+              status: 'error',
+              message: unresolved.length > 0 ? '未提取到有效信息，已列入下方待补录' : '未提取到有效信息，请检查图片清晰度',
+            })
           }
         } catch (e) {
           totalFailed++
@@ -153,11 +204,13 @@ export function OcrSection() {
     if (items.length > 1) {
       if (totalAdded + totalMerged > 0) {
         toast.success(
-          `批量识别完成：新增 ${totalAdded} 人${totalMerged > 0 ? `，按人合并 ${totalMerged} 份证件` : ''}${totalFailed > 0 ? `，${totalFailed} 个文件失败` : ''}`,
+          `批量识别完成：新增 ${totalAdded} 人${totalMerged > 0 ? `，按人合并 ${totalMerged} 份证件` : ''}${totalFailed > 0 ? `，${totalFailed} 个文件失败` : ''}${totalUnresolved > 0 ? `，${totalUnresolved} 页待人工补录` : ''}`,
         )
       } else {
-        toast.error(`${totalFailed} 个文件均未识别出有效信息`)
+        toast.error(`${totalFailed} 个文件均未识别出有效信息${totalUnresolved > 0 ? '，已列入待补录，可对照原图手动录入' : ''}`)
       }
+    } else if (totalUnresolved > 0) {
+      toast.warning(`有 ${totalUnresolved} 页未识别出人员信息，请核对是否需要补录`)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -247,6 +300,57 @@ export function OcrSection() {
         </div>
       )}
 
+      {unresolvedPages.length > 0 && (
+        <div className="space-y-3 rounded-lg border border-warning/60 bg-warning-soft/40 p-4">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium">有 {unresolvedPages.length} 页未识别出人员信息，可能需要补录</p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                这些页面可能是空白页、证书背面，也可能是识别失败的证件页。点击缩略图放大核对：确属证件页的，点「补录」对照原图手工录入；无关页面点「忽略」。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={clearUnresolvedPages}
+              className="shrink-0 text-xs text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline"
+            >
+              全部忽略
+            </button>
+          </div>
+          <ul className="flex gap-3 overflow-x-auto pb-1">
+            {unresolvedPages.map((p) => (
+              <li key={p.id} className="w-32 shrink-0 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setViewer({ src: p.image, caption: `${p.fileName} · 第${Math.floor(p.page)}页` })}
+                  className="block h-36 w-full cursor-zoom-in overflow-hidden rounded-md border bg-card transition-colors hover:border-primary"
+                  title="点击放大核对"
+                >
+                  <img src={p.image} alt={`${p.fileName} 第${Math.floor(p.page)}页`} className="h-full w-full object-contain" />
+                </button>
+                <p className="truncate text-[11px] text-muted-foreground" title={p.fileName}>
+                  {p.fileName} · 第{Math.floor(p.page)}页
+                </p>
+                <div className="flex gap-1">
+                  <Button size="sm" variant="outline" className="h-7 flex-1 px-1 text-xs" onClick={() => reenterPage(p)}>
+                    <UserPlus className="mr-0.5 h-3 w-3" /> 补录
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs text-muted-foreground"
+                    onClick={() => removeUnresolvedPage(p.id)}
+                  >
+                    忽略
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {crew.length > 0 && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -259,6 +363,7 @@ export function OcrSection() {
               size="sm"
               onClick={() => {
                 setCrew([])
+                clearUnresolvedPages()
                 toast.info('名单已清空')
               }}
             >
@@ -277,6 +382,8 @@ export function OcrSection() {
           </p>
         </div>
       )}
+
+      {viewer && <ImageViewer src={viewer.src} caption={viewer.caption} onClose={() => setViewer(null)} />}
     </div>
   )
 }

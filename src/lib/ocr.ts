@@ -194,15 +194,15 @@ async function decodeJ2K(data: Uint8Array): Promise<HTMLCanvasElement | null> {
 
 /* ---------- 页面处理 ---------- */
 
-/** 生成缩略图（宽 360px JPEG，用于结果表格悬停核对原图；仅存内存不持久化） */
+/** 生成页面预览图（宽 1440px JPEG：悬停预览由浏览器缩小展示，点击放大后可逐字核对；仅存内存不持久化） */
 function makeThumb(canvas: HTMLCanvasElement): string {
-  const w = 360
+  const w = Math.min(1440, canvas.width)
   const h = Math.round((canvas.height / canvas.width) * w)
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
   c.getContext('2d')!.drawImage(canvas, 0, 0, w, h)
-  return c.toDataURL('image/jpeg', 0.6)
+  return c.toDataURL('image/jpeg', 0.75)
 }
 
 async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<OcrPageResult> {
@@ -360,23 +360,30 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   // 先试 JPEG2000 直接解码（pdf.js 对这类码流渲染空白），失败再 4 倍渲染 + 增强 + 旋转
   const out: OcrPageResult[] = []
   let jpxHandled = false // 图像流是文件级的，只解码一次，避免每个空页重复识别同一批图
+  let jpxDecodedAny = false // 任一 JPEG2000 流解码成功后，空白渲染页的内容都在解码图里，无需再 4 倍重渲空白原页
   for (const r of pages) {
     if (r.lines.length >= 2) {
       out.push(r)
       continue
     }
-    if (!jpxHandled && jpxStreams.length) {
-      jpxHandled = true
-      statusHook?.(`检测到 JPEG2000 扫描件，正在解码补救…`)
-      let idx = 0
-      for (const stream of jpxStreams) {
-        const canvas = await decodeJ2K(stream)
-        if (!canvas || canvas.width * canvas.height < 100_000) continue
-        idx++
-        let pr = await ocrPageCanvas(canvas, r.page + idx / 100)
-        if (pr.lines.length < 2) pr = await rescueEmptyPage(canvas, pr.page, pr)
-        if (pr.lines.length >= 2) out.push(pr)
+    if (jpxStreams.length) {
+      if (!jpxHandled) {
+        jpxHandled = true
+        statusHook?.(`检测到 JPEG2000 扫描件，正在解码补救…`)
+        let idx = 0
+        for (const stream of jpxStreams) {
+          const canvas = await decodeJ2K(stream)
+          if (!canvas || canvas.width * canvas.height < 100_000) continue
+          idx++
+          jpxDecodedAny = true
+          let pr = await ocrPageCanvas(canvas, r.page + idx / 100)
+          if (pr.lines.length < 2) pr = await rescueEmptyPage(canvas, pr.page, pr)
+          // 即使识别为空也保留：上层列入待补录，人工可查看解码原图补录
+          out.push(pr)
+        }
       }
+      // 本页是 JPEG2000 渲染空白页，内容已在解码图中；跳过对空白原页的 4 倍重渲（省一次识别）
+      if (jpxDecodedAny) continue
     }
     const page = await pdf.getPage(r.page)
     const viewport = page.getViewport({ scale: 4 })

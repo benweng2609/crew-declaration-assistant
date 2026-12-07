@@ -4,14 +4,17 @@ import type { CrewMember } from '@/lib/types'
 import { FIELD_KEYS, FIELD_LABELS, KEY_FIELDS, isExpired, isExpiringSoon } from '@/lib/types'
 import { getMemberThumb, removeCrewMember, updateCrewMember } from '@/lib/store'
 import { StatusChip } from './StatusChip'
+import { ImageViewer } from './ImageViewer'
 import { cn } from '@/lib/utils'
 
 /**
  * 可编辑船员名单表格。
  * editable=true 时单元格为输入框；否则只读展示。
+ * 来源列悬停快速预览，点击打开全屏查看器（缩放 / 平移 / 旋转）逐字核对。
  */
 export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; editable?: boolean }) {
   const [preview, setPreview] = useState<{ src: string; top: number; right: number } | null>(null)
+  const [viewer, setViewer] = useState<{ src: string; caption: string } | null>(null)
   if (crew.length === 0) return null
 
   return (
@@ -107,8 +110,11 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
                   )
                 })}
                 <td
-                  className="max-w-[140px] truncate px-2 py-1.5 text-xs text-muted-foreground"
-                  title={getMemberThumb(m.id) ? '悬停查看证件原图' : m.source}
+                  className={cn(
+                    'max-w-[140px] truncate px-2 py-1.5 text-xs text-muted-foreground',
+                    getMemberThumb(m.id) && 'cursor-zoom-in underline-offset-2 hover:text-foreground hover:underline',
+                  )}
+                  title={getMemberThumb(m.id) ? '悬停预览 · 点击放大核对' : m.source}
                   onMouseEnter={(e) => {
                     const thumb = getMemberThumb(m.id)
                     if (!thumb) return
@@ -116,6 +122,10 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
                     setPreview({ src: thumb, top: Math.min(r.top, window.innerHeight - 320), right: window.innerWidth - r.left + 8 })
                   }}
                   onMouseLeave={() => setPreview(null)}
+                  onClick={() => {
+                    const thumb = getMemberThumb(m.id)
+                    if (thumb) setViewer({ src: thumb, caption: m.source })
+                  }}
                 >
                   {m.source || '—'}
                 </td>
@@ -142,17 +152,18 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
           {crew.every((m) => KEY_FIELDS.every((k) => m.fields[k])) ? '关键字段齐全' : '有记录缺关键字段（标黄行）'}
         </StatusChip>
         <span className="ml-auto text-[11px] text-muted-foreground">
-          带「机读」标的字段来自证件机读区，准确率高；黄底字段识别置信度低，请对照原证核对（悬停来源列可看原图）
+          带「机读」标的字段来自证件机读区，准确率高；黄底字段识别置信度低，请对照原证核对（来源列悬停预览，点击放大）
         </span>
       </div>
       {preview && (
         <img
           src={preview.src}
           alt="证件原图"
-          className="pointer-events-none fixed z-50 w-80 rounded-md border bg-card shadow-xl"
+          className="pointer-events-none fixed z-50 w-[28rem] max-w-[90vw] rounded-md border bg-card shadow-xl"
           style={{ top: preview.top, right: preview.right }}
         />
       )}
+      {viewer && <ImageViewer src={viewer.src} caption={viewer.caption} onClose={() => setViewer(null)} />}
     </div>
   )
 }
