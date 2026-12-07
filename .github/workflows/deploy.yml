@@ -1,3 +1,4 @@
+# Build and publish the static app with GitHub Pages.
 name: Deploy to GitHub Pages
 
 on:
