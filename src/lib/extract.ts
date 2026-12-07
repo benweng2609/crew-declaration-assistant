@@ -271,11 +271,11 @@ function fixupByLayout(lines: LayoutLine[], out: Partial<Record<FieldKey, string
 
   // 签发机关：正则版常把「签发地点」标签本身或地点值抓进来，空间对齐最可靠
   // 海员证的标签常被误读（"签发机 Authonily" 丢了「关」），放宽到「签发机」前缀
-  const auth = take(/签发机[关构]?|签发机构/, { enRe: /AUTH|AUHO/ })
+  const auth = take(/签发机[关构]?|签发机构|发机关/, { enRe: /AUTH|AUHO/ })
   if (auth && !isLabelLine(auth)) {
-    // 台胞证的机关与签发地点可能粘成一行（"中华人民共和国出入境管理局 L 福建"），截到局名为止
-    const m = auth.match(/.*?(?:管理局|公安局|移民管理局|海事局)/)
-    out.issuingAuthority = (m ? m[0] : auth).trim()
+    // 台胞证的机关与签发地点可能粘成一行；暗光扫描偶发「管理局」漏「局」，按法定机关全称容错
+    const m = auth.match(/.*?(?:管理局|公安局|移民管理局|海事局|出入境管理)/)
+    out.issuingAuthority = (m ? m[0] : auth).replace(/出入境管理$/, '出入境管理局').trim()
   }
 
   if (!full) return

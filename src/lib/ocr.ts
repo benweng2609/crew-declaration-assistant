@@ -233,20 +233,36 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
   // PaddleOCR 是神经网络检测器，裁剪会改变检测缩放比，实测反而降低姓名区等难点位置的准确率
   const thumb = makeThumb(canvas)
 
-  const paddle = await paddleRecognize(canvas, statusHook)
-
+  let paddle = await paddleRecognize(canvas, statusHook)
+  const travelScore = (r: typeof paddle) =>
+    (r.text.match(/\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}/g) ?? []).length * 20 +
+    (/[男女性别]/.test(r.text) ? 5 : 0) + (/[A-Z]{2,}[,，]\s*[A-Z-]{2,}/.test(r.text) ? 5 : 0) + r.lines.length / 20
+  // 暗光台胞证常有文字但字段大面积漏读；只对低置信度且日期不全的页面增强重扫
+  if (paddle.confidence < 0.82 && /通行证|台胞证|INTENDED\s+FOR\s+I[T4]S\s+HOLDER/i.test(paddle.text) && travelScore(paddle) < 65) {
+    statusHook?.('证件较暗，正在增强对比度重扫…')
+    const enhanced = await paddleRecognize(enhanceContrast(canvas), statusHook)
+    if (travelScore(enhanced) > travelScore(paddle)) paddle = enhanced
+  }
   // 机读区校验：PaddleOCR 文本校验不过但疑似有机读区 → Tesseract 白名单兜底补扫
+  let text = paddle.text
   let mrzText = paddle.text
   const mrzScore = (m: ReturnType<typeof parseMrz>) =>
     (m ? Object.keys(m.fields).length + (m.checksOk ? 100 : 0) : -1) + (m?.fields.nameEn ? 10 : 0)
   let mrz = parseMrz(paddle.text)
-  if (!mrz?.checksOk && (looksLikeMrz(paddle.text) || /PASPOR|PASSPORT|REPUBLI[KC]/i.test(paddle.text))) {
+  const foreign = /PASPOR|PASSPORT|REPUBLI[KC]/i.test(paddle.text)
+  const visualDateCount = (paddle.text.match(/\d{1,2}\s*[A-Z]{3}\s*\d{4}/g) ?? []).length
+  if ((foreign || looksLikeMrz(paddle.text)) && (!mrz?.checksOk || (foreign && (visualDateCount < 3 || !/\b1A[A-Z0-9-]{6,}\s+[A-Z]/i.test(paddle.text))))) {
     try {
       const zone = await ocrMrzZone(canvas)
       const zoneMrz = parseMrz(`${paddle.text}\n${zone}`)
       if (mrzScore(zoneMrz) > mrzScore(mrz)) {
         mrzText = zone
         mrz = zoneMrz
+      }
+      // 过曝页的签发机关可能在主引擎漏读、却在区域兜底中清晰可读；仅接受不含邻栏标签的纯机关值
+      const authority = zone.match(/\b1A[A-Z0-9-]{6,}\s+([A-Z][A-Z ]{2,30})/i)?.[1]?.trim()
+      if (!/\b1A[A-Z0-9-]{6,}\s+[A-Z]/i.test(text) && authority && !/NORE|KANTOR|MENGELUARKAN|OFFICE/i.test(authority)) {
+        text += `\nISSUING AUTHORITY: ${authority}`
       }
     } catch {
       /* 兜底引擎加载失败不影响主流程 */
@@ -264,7 +280,7 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
     }
   }
 
-  return { page, text: paddle.text, mrzText, lines: paddle.lines, confidence: paddle.confidence, thumb }
+  return { page, text, mrzText, lines: paddle.lines, confidence: paddle.confidence, thumb }
 }
 
 /** 空页救援预处理①：直方图 2%~98% 分位线性拉伸，救回严重过曝发白 / 灰暗的扫描页 */
