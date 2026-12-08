@@ -64,7 +64,26 @@ export function OcrSection() {
       }
     }
     if (!ocrModule) throw lastErr
-    const pages = await ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
+    const rawPages = await ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
+    // JPEG2000 一页可能拆成背景、注意事项、资料页多图；按物理页合并，避免重复计人或漏人
+    const pageGroups = new Map<number, typeof rawPages>()
+    for (const page of rawPages) {
+      const key = Math.floor(page.page)
+      pageGroups.set(key, [...(pageGroups.get(key) ?? []), page])
+    }
+    const pages = [...pageGroups.values()].map((group) => {
+      const primary = [...group].sort((a, b) => {
+        const score = (p: (typeof group)[number]) =>
+          (parseMrz(p.text)?.checksOk ? 1000 : 0) + (p.text.match(/\d{1,2}\s*[A-Z]{3}\s*\d{4}/gi)?.length ?? 0) * 20 + p.lines.length
+        return score(b) - score(a)
+      })[0]
+      return {
+        ...primary,
+        page: Math.floor(primary.page),
+        text: group.map((p) => p.text).filter(Boolean).join('\n'),
+        mrzText: group.map((p) => p.mrzText).filter(Boolean).join('\n'),
+      }
+    })
     const members: CrewMember[] = []
     const emptyPages: typeof pages = []
     for (const page of pages) {
@@ -92,6 +111,15 @@ export function OcrSection() {
         }
       }
 
+      const travelDocument = /PASPOR|PASSPORT|TGLHABIS|DATEOFEXPIRY/i.test(text)
+      if (!fields.docNumber && travelDocument) {
+        const candidate = text.match(/^\s*[A-Z]\d{7,8}\s*$/im)?.[0].trim()
+        if (candidate) {
+          fields.docNumber = candidate
+          fieldSources.docNumber = 'ocr'
+        }
+      }
+
       // 外籍船员没有中文姓名，申报名单的姓名栏填护照拉丁名
       if (!fields.name && fields.nameEn && fields.nationality && fields.nationality !== '中国') {
         fields.name = fields.nameEn
@@ -112,10 +140,11 @@ export function OcrSection() {
         if (hits.length === 0 || Math.max(...hits.map((l) => l.confidence)) < 0.85) lowConf[k] = true
       }
 
-      const meaningful = fields.name || fields.docNumber || fields.nameEn
+      const hasPersonData = /\b\d{1,2}\s*[A-Z]{3}\s*\d{4}\b/i.test(text) || (fields.issueDate && fields.expiryDate)
+      const meaningful = fields.name || fields.docNumber || fields.nameEn || (travelDocument && hasPersonData)
       if (!meaningful) {
-        if (members.length > 0) {
-          // 本页没有提取到关键信息（可能是证书背面/附加页），把空白字段补到上一条
+        if (members.length > 0 && pages.length === 1) {
+          // 单页证件的局部结果可把空白字段补到已识别人员；多页文件不能跨页吞掉漏读人员
           const prev = members[members.length - 1]
           for (const k of FIELD_KEYS) {
             if (!prev.fields[k] && fields[k]) {
@@ -126,7 +155,6 @@ export function OcrSection() {
           }
           prev.confidence = calcConfidence(prev.fields)
         } else {
-          // 有文字但提不出任何人（版面过差/严重过曝），且前面还没有人可挂靠
           emptyPages.push(page)
         }
         continue
@@ -143,10 +171,9 @@ export function OcrSection() {
       if (page.thumb) setMemberThumb(member.id, page.thumb)
       members.push(member)
     }
-    // 待补录判定：多人拼贴文件（识出 ≥2 人）里没产出人的页面，或整份文件一无所获——列入待补录提示；
-    // 单人证件文件（恰识出 1 人）的空白背面/附加页属正常，不打扰
+    // 只有单页单证件可以豁免；多页文件的未读出页必须留痕，避免静默漏人
     const unresolved: UnresolvedPage[] =
-      members.length === 1
+      members.length === 1 && pages.length === 1
         ? []
         : emptyPages.map((page) => ({
             id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -181,7 +208,7 @@ export function OcrSection() {
             const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
             patchQueue(item.id, {
               status: 'done',
-              message: `识别 ${members.length} 份证件 · 新增 ${added} 人${merged > 0 ? ` · 合并到已有 ${merged} 份` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页待补录` : ''}`,
+              message: `识出 ${members.length} 名船员 · 新增 ${added} 人${merged > 0 ? ` · 合并 ${merged} 份证件` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页未读出` : ''}`,
             })
           } else {
             totalFailed++
@@ -244,6 +271,7 @@ export function OcrSection() {
   }
 
   const busy = queue.some((q) => q.status === 'processing' || q.status === 'pending')
+  const reviewCount = crew.filter((m) => FIELD_KEYS.some((k) => !m.fields[k] || m.lowConf?.[k])).length
 
   return (
     <div className="space-y-6">
@@ -297,6 +325,21 @@ export function OcrSection() {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {(crew.length > 0 || unresolvedPages.length > 0) && (
+        <div className="rounded-lg border bg-card px-4 py-3" aria-live="polite">
+          <p className="text-sm font-medium">
+            已识别 <span className="text-lg font-semibold text-success">{crew.length}</span> 名船员
+            <span className="mx-2 text-muted-foreground">·</span>
+            <span className={cn(unresolvedPages.length > 0 && 'text-warning')}>{unresolvedPages.length} 页未读出</span>
+            <span className="mx-2 text-muted-foreground">·</span>
+            <span className={cn(reviewCount > 0 && 'text-warning')}>{reviewCount} 人字段待核对</span>
+          </p>
+          {unresolvedPages.length > 0 && (
+            <p className="mt-1 text-xs text-muted-foreground">未读出页按每页 1 人核对补录；空白页、签注页等无关页面可忽略。</p>
+          )}
         </div>
       )}
 

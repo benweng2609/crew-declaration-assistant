@@ -134,9 +134,15 @@ function getJ2K(): Promise<J2KModule> {
   return j2kModule
 }
 
-/** 在 PDF 原始字节中定位 /JPXDecode 图像流（按 stream...endstream 边界抠取，去重） */
-function extractJpxStreams(buf: ArrayBuffer): Uint8Array[] {
+interface JpxStream {
+  objectId: number
+  data: Uint8Array
+}
+
+/** 在 PDF 原始字节中定位 /JPXDecode 图像流，并保留对象号以对应到具体页面 */
+function extractJpxStreams(buf: ArrayBuffer): JpxStream[] {
   const bytes = new Uint8Array(buf)
+  const raw = new TextDecoder('latin1').decode(bytes)
   const needle = new TextEncoder().encode('/JPXDecode')
   const streamKw = new TextEncoder().encode('stream')
   const endKw = new TextEncoder().encode('endstream')
@@ -147,14 +153,15 @@ function extractJpxStreams(buf: ArrayBuffer): Uint8Array[] {
     }
     return -1
   }
-  const out: Uint8Array[] = []
+  const out: JpxStream[] = []
   const seen = new Set<string>()
   let pos = 0
   for (;;) {
     const hit = find(needle, pos, bytes.length)
     if (hit < 0) break
     pos = hit + needle.length
-    // 图像字典在 stream 关键字之前；stream 关键字在字典之后不远处
+    const objectMatches = [...raw.slice(Math.max(0, hit - 2000), hit).matchAll(/(\d+)\s+\d+\s+obj\s*<</g)]
+    const objectId = Number(objectMatches.at(-1)?.[1])
     const s = find(streamKw, hit, Math.min(hit + 2000, bytes.length))
     if (s < 0) continue
     let start = s + streamKw.length
@@ -165,19 +172,31 @@ function extractJpxStreams(buf: ArrayBuffer): Uint8Array[] {
     let end = e
     while (end > start && (bytes[end - 1] === 10 || bytes[end - 1] === 13)) end--
     const data = bytes.slice(start, end)
-    // 码流魔数：jp2 签名盒 0000000C6A502020 / j2k  codestream FF4FFF51
     const isJp2 = data[0] === 0 && data[1] === 0 && data[2] === 0 && data[3] === 0x0c
     const isJ2k = data[0] === 0xff && data[1] === 0x4f && data[2] === 0xff && data[3] === 0x51
-    if (!isJp2 && !isJ2k) continue
-    // 同一扫描图常被引用两次（图像+掩码各引一次），按长度+采样哈希去重
+    if (!objectId || (!isJp2 && !isJ2k)) continue
     let h = 0
     for (let i = 0; i < data.length; i += 4096) h = (h * 31 + data[i]) | 0
     const key = `${data.length}:${h}`
     if (seen.has(key)) continue
     seen.add(key)
-    out.push(data)
+    out.push({ objectId, data })
   }
   return out
+}
+
+/** 页面对象通过 Resources 间接引用图片；只取本页引用的对象，避免跨页漏人/重复 */
+function pageImageObjectIds(raw: string, pageObjectId: number): Set<number> {
+  const getObject = (id: number | string) =>
+    raw.match(new RegExp(`(?:^|\\s)${id}\\s+\\d+\\s+obj\\b([^]*?)endobj`))?.[1] ?? ''
+  const page = getObject(pageObjectId)
+  const resourceId = page.match(/\/Resources\s+(\d+)\s+\d+\s+R/)?.[1]
+  const resources = resourceId ? getObject(resourceId) : page
+  const xobjectId = resources.match(/\/XObject\s+(\d+)\s+\d+\s+R/)?.[1]
+  const xobjects = xobjectId ? getObject(xobjectId) : resources.match(/\/XObject\s*<<([^]*?)>>/)?.[1] ?? ''
+  const ids = new Set<number>()
+  for (const m of xobjects.matchAll(/\/[A-Za-z0-9]+\s+(\d+)\s+\d+\s+R/g)) ids.add(Number(m[1]))
+  return ids
 }
 
 /** OpenJPEG WASM 解码 JPEG2000 码流为画布；失败返回 null（不阻断主流程） */
@@ -372,6 +391,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   // 必须先于 getDocument 抠出 JPEG2000 码流：pdf.js 会 detach（转移）buf，
   // 之后再读会抛 "Cannot perform Construct on a detached ArrayBuffer"
   const jpxStreams = extractJpxStreams(buf)
+  const rawPdf = jpxStreams.length ? new TextDecoder('latin1').decode(buf) : ''
   const task = pdfjs.getDocument({ data: buf })
   const pdf = await task.promise
   const maxPages = Math.min(pdf.numPages, 60)
@@ -398,33 +418,44 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   // 空页救援：一页多证拼贴、过曝、竖放 MRZ 条、JPEG2000 渲染空白等首页识别为空的页面。
   // 先试 JPEG2000 直接解码（pdf.js 对这类码流渲染空白），失败再 4 倍渲染 + 增强 + 旋转
   const out: OcrPageResult[] = []
-  let jpxHandled = false // 图像流是文件级的，只解码一次，避免每个空页重复识别同一批图
-  let jpxDecodedAny = false // 任一 JPEG2000 流解码成功后，空白渲染页的内容都在解码图里，无需再 4 倍重渲空白原页
+  let fallbackJpxHandled = false
   for (const r of pages) {
     if (r.lines.length >= 2) {
       out.push(r)
       continue
     }
-    if (jpxStreams.length) {
-      if (!jpxHandled) {
-        jpxHandled = true
-        statusHook?.(`检测到 JPEG2000 扫描件，正在解码补救…`)
-        let idx = 0
-        for (const stream of jpxStreams) {
-          const canvas = await decodeJ2K(stream)
-          if (!canvas || canvas.width * canvas.height < 100_000) continue
-          idx++
-          jpxDecodedAny = true
-          let pr = await ocrPageCanvas(canvas, r.page + idx / 100)
-          if (pr.lines.length < 2) pr = await rescueEmptyPage(canvas, pr.page, pr)
-          // 即使识别为空也保留：上层列入待补录，人工可查看解码原图补录
-          out.push(pr)
-        }
-      }
-      // 本页是 JPEG2000 渲染空白页，内容已在解码图中；跳过对空白原页的 4 倍重渲（省一次识别）
-      if (jpxDecodedAny) continue
-    }
     const page = await pdf.getPage(r.page)
+    const pageObjectId = (page as unknown as { ref?: { num?: number } }).ref?.num
+    const imageIds = pageObjectId ? pageImageObjectIds(rawPdf, pageObjectId) : new Set<number>()
+    let streams = jpxStreams.filter((s) => imageIds.has(s.objectId))
+    // 老版/异常 PDF 取不到页对象时保留原兜底，但整份文件只尝试一次
+    if (streams.length === 0 && imageIds.size === 0 && !fallbackJpxHandled) streams = jpxStreams
+    if (streams.length > 0) {
+      fallbackJpxHandled = true
+      statusHook?.(`第 ${r.page} 页检测到 JPEG2000 扫描图，正在解码补救…`)
+      let decodedAny = false
+      let idx = 0
+      for (const stream of streams) {
+        const decoded = await decodeJ2K(stream.data)
+        if (!decoded || decoded.width * decoded.height < 100_000) continue
+        idx++
+        decodedAny = true
+        let canvas = decoded
+        if (decoded.width < 1200) {
+          canvas = document.createElement('canvas')
+          canvas.width = 1200
+          canvas.height = Math.round((decoded.height / decoded.width) * 1200)
+          canvas.getContext('2d')!.drawImage(decoded, 0, 0, canvas.width, canvas.height)
+        }
+        let pr = await ocrPageCanvas(canvas, r.page + idx / 100)
+        if (pr.lines.length < 2) pr = await rescueEmptyPage(canvas, pr.page, pr)
+        out.push(pr)
+      }
+      if (decodedAny) {
+        page.cleanup()
+        continue
+      }
+    }
     const viewport = page.getViewport({ scale: 4 })
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
@@ -455,4 +486,4 @@ import { normalizeDate } from './types'
 ;(window as unknown as { __normalizeDate?: typeof normalizeDate }).__normalizeDate = normalizeDate
 ;(window as unknown as { __mrz?: typeof parseMrz }).__mrz = parseMrz
 ;(window as unknown as { __mrzZone?: typeof ocrMrzZone }).__mrzZone = ocrMrzZone
-;(window as unknown as { __jpx?: unknown }).__jpx = { extractJpxStreams, decodeJ2K }
+;(window as unknown as { __jpx?: unknown }).__jpx = { extractJpxStreams, decodeJ2K, pageImageObjectIds }
