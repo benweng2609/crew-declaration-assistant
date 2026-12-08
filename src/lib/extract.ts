@@ -1,5 +1,6 @@
 import type { FieldKey } from './types'
 import { normalizeDate } from './types'
+import { normalizeCommonPlace } from './places'
 
 /**
  * 从 OCR 全文中按中文标签启发式提取字段。
@@ -170,6 +171,8 @@ export function extractFields(
     else if (/护照|海员证|SEAFARER/i.test(compact)) fixupByLayout(lines, out, true)
     else if (/PASPOR|PASSPORT/i.test(compact)) fixupForeignLayout(lines, out)
   }
+  if (out.birthPlace) out.birthPlace = normalizeCommonPlace(out.birthPlace)
+  if (out.issuingAuthority) out.issuingAuthority = normalizeCommonPlace(out.issuingAuthority)
   return out
 }
 
