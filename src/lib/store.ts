@@ -135,7 +135,7 @@ export function removeCrewMember(id: string) {
   emit()
 }
 
-/* ---------- 待补录页（仅内存，不持久化）：文件中未识别出人员的页面，提示人工核对补录 ---------- */
+/* ---------- 待补录页（仅提示状态不持久化；对应空白船员记录会持久化，刷新也不丢） ---------- */
 
 export interface UnresolvedPage {
   id: string
@@ -144,6 +144,8 @@ export interface UnresolvedPage {
   page: number
   /** 页面大图 dataURL */
   image: string
+  /** 为防止漏人自动保留的名单记录 */
+  memberId: string
 }
 
 let unresolvedPages: UnresolvedPage[] = []
@@ -158,13 +160,25 @@ export function addUnresolvedPages(pages: UnresolvedPage[]) {
   emit()
 }
 
+/** 开始补录：保留已建立的空白行，仅移除待补录提示 */
 export function removeUnresolvedPage(id: string) {
   unresolvedPages = unresolvedPages.filter((p) => p.id !== id)
   emit()
 }
 
+/** 忽略无关页：同时删除自动生成的空白记录，避免空白页混入申报名单 */
+export function ignoreUnresolvedPage(id: string) {
+  const page = unresolvedPages.find((p) => p.id === id)
+  if (page) {
+    removeCrewMember(page.memberId)
+    removeUnresolvedPage(id)
+  }
+}
+
 export function clearUnresolvedPages() {
   if (unresolvedPages.length === 0) return
+  const ids = new Set(unresolvedPages.map((p) => p.memberId))
+  crew = crew.filter((m) => !ids.has(m.id))
   unresolvedPages = []
   emit()
 }

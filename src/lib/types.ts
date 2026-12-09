@@ -46,6 +46,8 @@ export interface CrewMember {
   confidence: number
   /** 低置信度字段：识别引擎对来源文本行的把握不足，需人工重点核对 */
   lowConf?: Partial<Record<FieldKey, boolean>>
+  /** 识别失败但为防漏人保留的空白记录，需人工补录 */
+  pendingReview?: boolean
   /** 备用证件号（如 IMO 名单同时列出护照号与海员证号，另一个进这里用于跨表匹配） */
   altDocNumbers?: string[]
 }

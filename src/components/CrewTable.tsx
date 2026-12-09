@@ -61,7 +61,8 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
                             onChange={(e) =>
                               updateCrewMember(m.id, {
                                 fields: { ...m.fields, [k]: e.target.value },
-                                fieldSources: { ...m.fieldSources, [k]: src ?? 'manual' },
+                                fieldSources: { ...m.fieldSources, [k]: 'manual' },
+                                pendingReview: false,
                                 // 人工修改过即视为已核对，摘掉低置信度标记
                                 lowConf: { ...m.lowConf, [k]: false },
                               })
@@ -127,6 +128,7 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
                     if (thumb) setViewer({ src: thumb, caption: m.source })
                   }}
                 >
+                  {m.pendingReview && <span className="mr-1 rounded-sm bg-warning-soft px-1 py-0.5 font-medium text-warning">待补录</span>}
                   {m.source || '—'}
                 </td>
                 {editable && (

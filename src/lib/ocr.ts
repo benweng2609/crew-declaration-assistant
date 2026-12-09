@@ -270,8 +270,10 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
     (m ? Object.keys(m.fields).length + (m.checksOk ? 100 : 0) : -1) + (m?.fields.nameEn ? 10 : 0)
   let mrz = parseMrz(paddle.text)
   const foreign = /PASPOR|PASSPORT|REPUBLI[KC]/i.test(paddle.text)
-  const visualDateCount = (paddle.text.match(/\d{1,2}\s*[A-Z]{3}\s*\d{4}/g) ?? []).length
-  if ((foreign || looksLikeMrz(paddle.text)) && (!mrz?.checksOk || (foreign && (visualDateCount < 3 || !/\b1A[A-Z0-9-]{6,}\s+[A-Z]/i.test(paddle.text))))) {
+  // 只有关键视读字段确实缺失才启动第二引擎；机读区校验通过且字段齐全时直接结束。
+  const visual = extractFields(text, paddle.lines)
+  const missingVisual = foreign && (!visual.issueDate || !visual.birthPlace || !visual.issuingAuthority)
+  if ((foreign || looksLikeMrz(paddle.text)) && (!mrz?.checksOk || missingVisual)) {
     try {
       const zone = await ocrMrzZone(canvas)
       const zoneMrz = parseMrz(`${paddle.text}\n${zone}`)

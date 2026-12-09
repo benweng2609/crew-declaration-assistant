@@ -12,6 +12,7 @@ import {
   addCrew,
   addUnresolvedPages,
   clearUnresolvedPages,
+  ignoreUnresolvedPage,
   mergeCrew,
   removeUnresolvedPage,
   setCrew,
@@ -29,6 +30,7 @@ interface QueueItem {
   file: File
   status: 'pending' | 'processing' | 'done' | 'error'
   message: string
+  startedAt: number
 }
 
 export function OcrSection() {
@@ -41,13 +43,10 @@ export function OcrSection() {
   const patchQueue = (id: string, patch: Partial<QueueItem>) =>
     setQueue((q) => q.map((it) => (it.id === id ? { ...it, ...patch } : it)))
 
-  /** 手工补录：为未识别页新建空白行并挂上原图，人工对照填写 */
+  /** 手工补录：空白行已在识别时自动保留，这里只关闭提示，避免重复计人 */
   const reenterPage = (p: UnresolvedPage) => {
-    const member = createCrewMember({ source: `${p.fileName} · 第${Math.floor(p.page)}页（手工补录）` })
-    addCrew([member])
-    setMemberThumb(member.id, p.image)
     removeUnresolvedPage(p.id)
-    toast.success('已添加空白行，请对照原图填写（点击该行来源列可放大原图）')
+    toast.success('该页已在名单中保留待补录行，请对照原图填写（点击来源列可放大）')
   }
 
   const recognizeOne = async (item: QueueItem): Promise<{ members: CrewMember[]; unresolved: UnresolvedPage[] }> => {
@@ -93,10 +92,10 @@ export function OcrSection() {
         continue
       }
 
-      // 主文本 MRZ 校验位全对才直接采用；否则与机读区兜底识别结果按字段合并（兜底识别优先）
+      // 主文本与机读区兜底结果合并；同字段优先保留主文本中已通过校验的值，兜底补齐缺失字段（尤其姓名）
       const mrzMain = parseMrz(text)
-      const mrzAlt = mrzMain?.checksOk ? null : parseMrz(page.mrzText)
-      const mrzFields: Partial<Record<FieldKey, string>> = { ...mrzMain?.fields, ...mrzAlt?.fields }
+      const mrzAlt = parseMrz(page.mrzText)
+      const mrzFields: Partial<Record<FieldKey, string>> = { ...mrzAlt?.fields, ...mrzMain?.fields }
       const ocrFields = extractFields(text, page.lines)
 
       const fields = emptyFields()
@@ -120,8 +119,8 @@ export function OcrSection() {
         }
       }
 
-      // 外籍船员没有中文姓名，申报名单的姓名栏填护照拉丁名
-      if (!fields.name && fields.nameEn && fields.nationality && fields.nationality !== '中国') {
+      // 外籍船员没有中文姓名，申报名单的姓名栏填护照拉丁名；国籍漏读不应阻碍姓名入库
+      if (!fields.name && fields.nameEn && fields.nationality !== '中国' && (fields.nationality || travelDocument)) {
         fields.name = fields.nameEn
         fieldSources.name = fieldSources.nameEn
       }
@@ -139,9 +138,17 @@ export function OcrSection() {
         })
         if (hits.length === 0 || Math.max(...hits.map((l) => l.confidence)) < 0.85) lowConf[k] = true
       }
+      // 日期逻辑交叉校验：不自动猜改，矛盾字段标黄要求人工核对。
+      if (fields.issueDate && fields.expiryDate && fields.issueDate > fields.expiryDate) {
+        lowConf.issueDate = lowConf.expiryDate = true
+      }
+      if (fields.birthDate && fields.issueDate && fields.birthDate >= fields.issueDate) {
+        lowConf.birthDate = lowConf.issueDate = true
+      }
 
       const hasPersonData = /\b\d{1,2}\s*[A-Z]{3}\s*\d{4}\b/i.test(text) || (fields.issueDate && fields.expiryDate)
-      const meaningful = fields.name || fields.docNumber || fields.nameEn || (travelDocument && hasPersonData)
+      const additionalNameLabel = /^(TAMBAHAN\s+)?ADDITIONAL$/i.test(fields.nameEn)
+      const meaningful = fields.name || fields.docNumber || (fields.nameEn && !additionalNameLabel) || (travelDocument && hasPersonData)
       if (!meaningful) {
         if (members.length > 0 && pages.length === 1) {
           // 单页证件的局部结果可把空白字段补到已识别人员；多页文件不能跨页吞掉漏读人员
@@ -171,50 +178,59 @@ export function OcrSection() {
       if (page.thumb) setMemberThumb(member.id, page.thumb)
       members.push(member)
     }
-    // 只有单页单证件可以豁免；多页文件的未读出页必须留痕，避免静默漏人
-    const unresolved: UnresolvedPage[] =
-      members.length === 1 && pages.length === 1
-        ? []
-        : emptyPages.map((page) => ({
-            id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            fileName: item.file.name,
-            page: page.page,
-            image: page.thumb,
-          }))
+    // 未读出页也先保留一条名单记录：宁可待补录，也不能静默漏掉整名船员。
+    // 空白页、签注页可在下方「忽略」，会连同占位记录一起删除。
+    const unresolved = emptyPages.map((page) => {
+      const member = createCrewMember({
+        pendingReview: true,
+        source: `${item.file.name} · 第${page.page}页（待补录）`,
+      })
+      if (page.thumb) setMemberThumb(member.id, page.thumb)
+      members.push(member)
+      return {
+        id: `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        fileName: item.file.name,
+        page: page.page,
+        image: page.thumb,
+        memberId: member.id,
+      }
+    })
     return { members, unresolved }
   }
 
   const processQueue = useCallback(async (items: QueueItem[]) => {
     if (processingRef.current) return
     processingRef.current = true
+    const batchStartedAt = Date.now()
     let totalAdded = 0
     let totalMerged = 0
     let totalFailed = 0
     let totalUnresolved = 0
-    // 多文件并行：识别引擎池在 ocr 层限流（2~4 个 worker），这里全部同时启动
+    const elapsed = (startedAt: number) => `${((Date.now() - startedAt) / 1000).toFixed(1)} 秒`
+    // 多文件并行解析，OCR 推理在引擎内部串行排队，避免并发导致结果串页。
     await Promise.all(
       items.map(async (item) => {
         patchQueue(item.id, { status: 'processing', message: '识别中…' })
         try {
           const { members, unresolved } = await recognizeOne(item)
-          if (unresolved.length > 0) {
-            addUnresolvedPages(unresolved)
-            totalUnresolved += unresolved.length
-          }
+          const recognized = members.filter((m) => !m.pendingReview).length
+          addUnresolvedPages(unresolved)
+          totalUnresolved += unresolved.length
           if (members.length > 0) {
             const { added, merged } = mergeCrew(members)
-            totalAdded += added
+            const addedRecognized = Math.max(0, added - unresolved.length)
+            totalAdded += addedRecognized
             totalMerged += merged
             const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
             patchQueue(item.id, {
               status: 'done',
-              message: `识出 ${members.length} 名船员 · 新增 ${added} 人${merged > 0 ? ` · 合并 ${merged} 份证件` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页未读出` : ''}`,
+              message: `识出 ${recognized} 名船员 · 新增 ${addedRecognized} 人${merged > 0 ? ` · 合并 ${merged} 份证件` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页已保留待补录` : ''} · 耗时 ${elapsed(item.startedAt)}`,
             })
           } else {
             totalFailed++
             patchQueue(item.id, {
               status: 'error',
-              message: unresolved.length > 0 ? '未提取到有效信息，已列入下方待补录' : '未提取到有效信息，请检查图片清晰度',
+              message: `未提取到有效信息，请检查文件内容 · 耗时 ${elapsed(item.startedAt)}`,
             })
           }
         } catch (e) {
@@ -229,15 +245,15 @@ export function OcrSection() {
     )
     processingRef.current = false
     if (items.length > 1) {
-      if (totalAdded + totalMerged > 0) {
+      if (totalAdded + totalMerged + totalUnresolved > 0) {
         toast.success(
-          `批量识别完成：新增 ${totalAdded} 人${totalMerged > 0 ? `，按人合并 ${totalMerged} 份证件` : ''}${totalFailed > 0 ? `，${totalFailed} 个文件失败` : ''}${totalUnresolved > 0 ? `，${totalUnresolved} 页待人工补录` : ''}`,
+          `批量处理完成：识出并新增 ${totalAdded} 人${totalMerged > 0 ? `，按人合并 ${totalMerged} 份证件` : ''}${totalFailed > 0 ? `，${totalFailed} 个文件失败` : ''}${totalUnresolved > 0 ? `，${totalUnresolved} 页已保留待补录` : ''} · 总耗时 ${elapsed(batchStartedAt)}`,
         )
       } else {
-        toast.error(`${totalFailed} 个文件均未识别出有效信息${totalUnresolved > 0 ? '，已列入待补录，可对照原图手动录入' : ''}`)
+        toast.error(`${totalFailed} 个文件均未识别出有效信息`)
       }
     } else if (totalUnresolved > 0) {
-      toast.warning(`有 ${totalUnresolved} 页未识别出人员信息，请核对是否需要补录`)
+      toast.warning(`已保留 ${totalUnresolved} 条待补录记录，请核对原页；无关页面可忽略`)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -252,6 +268,7 @@ export function OcrSection() {
         file: f,
         status: 'pending',
         message: '等待识别',
+        startedAt: Date.now(),
       }))
       setQueue((q) => [...items, ...q])
       void processQueue(items)
@@ -271,6 +288,8 @@ export function OcrSection() {
   }
 
   const busy = queue.some((q) => q.status === 'processing' || q.status === 'pending')
+  const pendingCount = crew.filter((m) => m.pendingReview).length
+  const recognizedCount = crew.length - pendingCount
   const reviewCount = crew.filter((m) => FIELD_KEYS.some((k) => !m.fields[k] || m.lowConf?.[k])).length
 
   return (
@@ -331,9 +350,9 @@ export function OcrSection() {
       {(crew.length > 0 || unresolvedPages.length > 0) && (
         <div className="rounded-lg border bg-card px-4 py-3" aria-live="polite">
           <p className="text-sm font-medium">
-            已识别 <span className="text-lg font-semibold text-success">{crew.length}</span> 名船员
+            已识别 <span className="text-lg font-semibold text-success">{recognizedCount}</span> 名船员
             <span className="mx-2 text-muted-foreground">·</span>
-            <span className={cn(unresolvedPages.length > 0 && 'text-warning')}>{unresolvedPages.length} 页未读出</span>
+            <span className={cn(pendingCount > 0 && 'text-warning')}>{pendingCount} 人已留行待补录</span>
             <span className="mx-2 text-muted-foreground">·</span>
             <span className={cn(reviewCount > 0 && 'text-warning')}>{reviewCount} 人字段待核对</span>
           </p>
@@ -383,7 +402,7 @@ export function OcrSection() {
                     size="sm"
                     variant="ghost"
                     className="h-7 px-2 text-xs text-muted-foreground"
-                    onClick={() => removeUnresolvedPage(p.id)}
+                    onClick={() => ignoreUnresolvedPage(p.id)}
                   >
                     忽略
                   </Button>
