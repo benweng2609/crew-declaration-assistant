@@ -83,33 +83,40 @@ async function fetchModel(url: string, onBytes: (n: number) => void, timeoutMs =
       /* Cache Storage 不可用时退回普通下载 */
     }
   }
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), referrerPolicy: 'no-referrer' })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  if (!res.body) return res.arrayBuffer()
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let got = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    chunks.push(value)
-    got += value.length
-    onBytes(value.length)
-  }
-  const out = new Uint8Array(got)
-  let o = 0
-  for (const c of chunks) {
-    out.set(c, o)
-    o += c.length
-  }
-  if (persistent) {
-    try {
-      await (await caches.open('crew-ocr-v5')).put(url, new Response(out.slice().buffer))
-    } catch {
-      /* 存储配额不足不影响本次识别 */
+  // AbortSignal.timeout 需要较新的浏览器；AbortController 可覆盖旧版 Edge / Firefox。
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, { signal: controller.signal, referrerPolicy: 'no-referrer' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    if (!res.body) return res.arrayBuffer()
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let got = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+      got += value.length
+      onBytes(value.length)
     }
+    const out = new Uint8Array(got)
+    let o = 0
+    for (const c of chunks) {
+      out.set(c, o)
+      o += c.length
+    }
+    if (persistent) {
+      try {
+        await (await caches.open('crew-ocr-v5')).put(url, new Response(out.slice().buffer))
+      } catch {
+        /* 存储配额不足不影响本次识别 */
+      }
+    }
+    return out.buffer
+  } finally {
+    window.clearTimeout(timeout)
   }
-  return out.buffer
 }
 
 async function loadModelBuffers(): Promise<{ detection: ArrayBuffer; recognition: ArrayBuffer; charactersDictionary: ArrayBuffer }> {

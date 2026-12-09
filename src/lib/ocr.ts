@@ -1,12 +1,13 @@
 import { createWorker, type Worker } from 'tesseract.js'
+import './promise-with-resolvers'
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
-import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import j2kFactory from '@cornerstonejs/codec-openjpeg/decodewasmjs'
 import j2kWasmUrl from '@cornerstonejs/codec-openjpeg/decodewasm?url'
 import { parseMrz } from './mrz'
 import { paddleRecognize, type PaddleLine } from './paddle'
 
-pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+// 使用带兼容补丁的 Worker 包，而不是直接引用 pdf.js 原始 Worker 文件。
+pdfjs.GlobalWorkerOptions.workerPort = new Worker(new URL('./pdf-worker', import.meta.url), { type: 'module' })
 
 /* ---------- 识别架构 ----------
  * 主力引擎：PaddleOCR（PP-OCRv5 mobile，中英混排强、自带方向分类，单页约 2 秒）
@@ -161,7 +162,7 @@ function extractJpxStreams(buf: ArrayBuffer): JpxStream[] {
     if (hit < 0) break
     pos = hit + needle.length
     const objectMatches = [...raw.slice(Math.max(0, hit - 2000), hit).matchAll(/(\d+)\s+\d+\s+obj\s*<</g)]
-    const objectId = Number(objectMatches.at(-1)?.[1])
+    const objectId = Number(objectMatches[objectMatches.length - 1]?.[1])
     const s = find(streamKw, hit, Math.min(hit + 2000, bytes.length))
     if (s < 0) continue
     let start = s + streamKw.length
@@ -404,7 +405,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
-    await page.render({ canvasContext: canvas.getContext('2d')!, viewport, canvas }).promise
+    await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise
     page.cleanup()
     tasks.push(
       ocrPageCanvas(canvas, p).then((r) => {
@@ -460,7 +461,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
-    await page.render({ canvasContext: canvas.getContext('2d')!, viewport, canvas }).promise
+    await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise
     page.cleanup()
     out.push(await rescueEmptyPage(canvas, r.page, r))
   }
