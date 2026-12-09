@@ -1,6 +1,6 @@
 import { createWorker, type Worker } from 'tesseract.js'
-import * as pdfjs from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import j2kFactory from '@cornerstonejs/codec-openjpeg/decodewasmjs'
 import j2kWasmUrl from '@cornerstonejs/codec-openjpeg/decodewasm?url'
 import { parseMrz } from './mrz'
