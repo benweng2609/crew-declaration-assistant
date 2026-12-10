@@ -405,17 +405,20 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   // 之后再读会抛 "Cannot perform Construct on a detached ArrayBuffer"
   const jpxStreams = extractJpxStreams(buf)
   const rawPdf = jpxStreams.length ? new TextDecoder('latin1').decode(buf) : ''
+  statusHook?.('正在解析 PDF 文件…')
   const task = pdfjs.getDocument({ data: buf })
-  const pdf = await task.promise
+  const pdf = await withTimeout(task.promise, 60_000, 'PDF 打开超过 1 分钟，请重新导出或拆分文件后重试')
   const maxPages = Math.min(pdf.numPages, 60)
   // 逐页渲染并识别，避免一次保留几十张高清画布导致 Edge/Chrome 内存耗尽。
   const pages: OcrPageResult[] = []
   for (let p = 1; p <= maxPages; p++) {
+    statusHook?.(`正在读取 PDF：第 ${p}/${maxPages} 页…`)
     const page = await withTimeout(pdf.getPage(p), 30_000, `第 ${p} 页读取超时`)
     const viewport = page.getViewport({ scale: 2 })
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
+    statusHook?.(`正在渲染 PDF：第 ${p}/${maxPages} 页…`)
     await withTimeout(page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise, 60_000, `第 ${p} 页渲染超时`)
     page.cleanup()
     pages.push(await ocrPageCanvas(canvas, p))
