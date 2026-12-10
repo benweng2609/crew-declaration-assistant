@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Download, FileImage, Loader2, Plus, RotateCcw, ShieldCheck, Trash2, UserPlus } from 'lucide-react'
 import { toast } from 'sonner'
 import { FileDrop } from '@/components/FileDrop'
@@ -299,6 +299,12 @@ export function OcrSection() {
   }
 
   const busy = queue.some((q) => q.status === 'processing' || q.status === 'pending')
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    if (!busy) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [busy])
   const pendingCount = crew.filter((m) => m.pendingReview).length
   const recognizedCount = crew.length - pendingCount
   const reviewCount = crew.filter((m) => FIELD_KEYS.some((k) => !m.fields[k] || m.lowConf?.[k])).length
@@ -347,8 +353,13 @@ export function OcrSection() {
                 ) : (
                   <FileImage className="h-4 w-4 text-muted-foreground" />
                 )}
-                <span className="min-w-0 flex-1 truncate font-medium">{it.file.name}</span>
-                <span className="hidden max-w-[320px] truncate text-xs text-muted-foreground md:block">{it.message}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-medium">{it.file.name}</p>
+                  <p className="mt-0.5 whitespace-normal break-words text-xs text-muted-foreground">
+                    {it.message}
+                    {(it.status === 'processing' || it.status === 'pending') && ` · 已等待 ${Math.floor((now - it.startedAt) / 1000)} 秒`}
+                  </p>
+                </div>
                 <StatusChip tone={it.status === 'done' ? 'success' : it.status === 'error' ? 'danger' : 'accent'}>
                   {it.status === 'done' ? '完成' : it.status === 'error' ? '失败' : '识别中'}
                 </StatusChip>
