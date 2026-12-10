@@ -22,17 +22,10 @@ export default function App() {
   // 注册全局导航，供其他模块（如生成页 → 比对页）跳转
   useEffect(() => registerNav(setSection), [])
 
-  // 页面空闲时预加载 PaddleOCR 模型（约 22MB，之后走浏览器缓存）并预热 WebGPU 着色器，
-  // 避免用户上传时才下载等待；同时预取识别管线模块（github.io 访问不稳定时尤为关键）
+  // 只预取程序文件，不提前初始化模型：模型预热与 PDF 首页渲染竞争 CPU，
+  // 在部分电脑上会导致渲染长时间无响应；上传后按阶段串行加载更稳定。
   useEffect(() => {
-    const warm = () => {
-      import('@/lib/ocr').catch(() => {})
-      import('@/lib/paddle')
-        .then((m) => m.prewarmPaddle())
-        .catch(() => {
-          /* 预热失败无碍，上传时会带重试再加载 */
-        })
-    }
+    const warm = () => import('@/lib/ocr').catch(() => {})
     const w = window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }
     if (w.requestIdleCallback) w.requestIdleCallback(warm, { timeout: 3000 })
     else setTimeout(warm, 1500)

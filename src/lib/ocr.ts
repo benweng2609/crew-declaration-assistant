@@ -154,7 +154,6 @@ interface JpxStream {
 function extractJpxStreams(buf: ArrayBuffer): JpxStream[] {
   const bytes = new Uint8Array(buf)
   const raw = new TextDecoder('latin1').decode(bytes)
-  const needle = new TextEncoder().encode('/JPXDecode')
   const streamKw = new TextEncoder().encode('stream')
   const endKw = new TextEncoder().encode('endstream')
   const find = (kw: Uint8Array, from: number, to: number): number => {
@@ -166,11 +165,9 @@ function extractJpxStreams(buf: ArrayBuffer): JpxStream[] {
   }
   const out: JpxStream[] = []
   const seen = new Set<string>()
-  let pos = 0
-  for (;;) {
-    const hit = find(needle, pos, bytes.length)
-    if (hit < 0) break
-    pos = hit + needle.length
+  for (const match of raw.matchAll(/\/(?:JPX|DCT)Decode/g)) {
+    const hit = match.index
+    if (hit === undefined) continue
     const objectMatches = [...raw.slice(Math.max(0, hit - 2000), hit).matchAll(/(\d+)\s+\d+\s+obj\s*<</g)]
     const objectId = Number(objectMatches[objectMatches.length - 1]?.[1])
     const s = find(streamKw, hit, Math.min(hit + 2000, bytes.length))
@@ -185,7 +182,8 @@ function extractJpxStreams(buf: ArrayBuffer): JpxStream[] {
     const data = bytes.slice(start, end)
     const isJp2 = data[0] === 0 && data[1] === 0 && data[2] === 0 && data[3] === 0x0c
     const isJ2k = data[0] === 0xff && data[1] === 0x4f && data[2] === 0xff && data[3] === 0x51
-    if (!objectId || (!isJp2 && !isJ2k)) continue
+    const isJpeg = data[0] === 0xff && data[1] === 0xd8
+    if (!objectId || (!isJpeg && !isJp2 && !isJ2k)) continue
     let h = 0
     for (let i = 0; i < data.length; i += 4096) h = (h * 31 + data[i]) | 0
     const key = `${data.length}:${h}`
@@ -210,9 +208,31 @@ function pageImageObjectIds(raw: string, pageObjectId: number): Set<number> {
   return ids
 }
 
+function orientCanvas(src: HTMLCanvasElement, rotation = 0): HTMLCanvasElement {
+  const angle = ((rotation % 360) + 360) % 360
+  if (angle === 0) return src
+  const out = document.createElement('canvas')
+  out.width = angle % 180 === 0 ? src.width : src.height
+  out.height = angle % 180 === 0 ? src.height : src.width
+  const ctx = out.getContext('2d')!
+  ctx.translate(out.width / 2, out.height / 2)
+  ctx.rotate((angle * Math.PI) / 180)
+  ctx.drawImage(src, -src.width / 2, -src.height / 2)
+  return out
+}
+
 /** OpenJPEG WASM 解码 JPEG2000 码流为画布；失败返回 null（不阻断主流程） */
-async function decodeJ2K(data: Uint8Array): Promise<HTMLCanvasElement | null> {
+async function decodeJ2K(data: Uint8Array, rotation = 0): Promise<HTMLCanvasElement | null> {
   try {
+    if (data[0] === 0xff && data[1] === 0xd8) {
+      const bitmap = await createImageBitmap(new Blob([data.slice().buffer], { type: 'image/jpeg' }))
+      const canvas = document.createElement('canvas')
+      canvas.width = bitmap.width
+      canvas.height = bitmap.height
+      canvas.getContext('2d')!.drawImage(bitmap, 0, 0)
+      bitmap.close()
+      return orientCanvas(canvas, rotation)
+    }
     const mod = await getJ2K()
     const decoder = new mod.J2KDecoder()
     decoder.getEncodedBuffer(data.length).set(data)
@@ -239,7 +259,7 @@ async function decodeJ2K(data: Uint8Array): Promise<HTMLCanvasElement | null> {
       d[j + 3] = 255
     }
     ctx.putImageData(img, 0, 0)
-    return canvas
+    return orientCanvas(canvas, rotation)
   } catch {
     return null
   }
@@ -400,7 +420,9 @@ async function ocrImageFile(file: File): Promise<OcrPageResult[]> {
 }
 
 async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
+  statusHook?.('正在读取 PDF 文件数据…')
   const buf = await file.arrayBuffer()
+  statusHook?.('正在检查 PDF 扫描图…')
   // 必须先于 getDocument 抠出 JPEG2000 码流：pdf.js 会 detach（转移）buf，
   // 之后再读会抛 "Cannot perform Construct on a detached ArrayBuffer"
   const jpxStreams = extractJpxStreams(buf)
@@ -414,22 +436,60 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   for (let p = 1; p <= maxPages; p++) {
     statusHook?.(`正在读取 PDF：第 ${p}/${maxPages} 页…`)
     const page = await withTimeout(pdf.getPage(p), 30_000, `第 ${p} 页读取超时`)
+    const pageObjectId = (page as unknown as { ref?: { num?: number } }).ref?.num
+    const imageIds = pageObjectId ? pageImageObjectIds(rawPdf, pageObjectId) : new Set<number>()
+    const directStreams = jpxStreams.filter((s) => imageIds.has(s.objectId)).sort((a, b) => b.data.length - a.data.length).slice(0, 1)
     const viewport = page.getViewport({ scale: 2 })
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
     statusHook?.(`正在渲染 PDF：第 ${p}/${maxPages} 页…`)
-    await withTimeout(page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise, 60_000, `第 ${p} 页渲染超时`)
-    page.cleanup()
-    pages.push(await ocrPageCanvas(canvas, p))
-    statusHook?.(`正在识别文字：第 ${p}/${maxPages} 页…`)
+    let rendered = true
+    try {
+      await withTimeout(page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise, 60_000, `第 ${p} 页渲染超时`)
+    } catch {
+      rendered = false
+    }
+    if (!rendered && directStreams.length > 0) {
+      statusHook?.(`正在解码 PDF 扫描图：第 ${p}/${maxPages} 页…`)
+      let decodedAny = false
+      let idx = 0
+      for (const stream of directStreams) {
+        const decoded = await decodeJ2K(stream.data, page.rotate)
+        if (!decoded || decoded.width * decoded.height < 100_000) continue
+        decodedAny = true
+        idx++
+        let canvas = decoded
+        if (decoded.width !== 1200) {
+          canvas = document.createElement('canvas')
+          canvas.width = 1200
+          canvas.height = Math.round((decoded.height / decoded.width) * 1200)
+          canvas.getContext('2d')!.drawImage(decoded, 0, 0, canvas.width, canvas.height)
+        }
+        let result = await ocrPageCanvas(canvas, p + idx / 100)
+        if (result.lines.length < 2) result = await rescueEmptyPage(canvas, result.page, result)
+        pages.push(result)
+      }
+      if (decodedAny) {
+        page.cleanup()
+        statusHook?.(`正在识别文字：第 ${p}/${maxPages} 页…`)
+        continue
+      }
+    }
+    if (rendered) {
+      page.cleanup()
+      pages.push(await ocrPageCanvas(canvas, p))
+      statusHook?.(`正在识别文字：第 ${p}/${maxPages} 页…`)
+      continue
+    }
+    throw new Error(`第 ${p} 页渲染超时，且无法直接读取内嵌扫描图，请拆分文件后重试`)
   }
   // 空页救援：一页多证拼贴、过曝、竖放 MRZ 条、JPEG2000 渲染空白等首页识别为空的页面。
   // 先试 JPEG2000 直接解码（pdf.js 对这类码流渲染空白），失败再 4 倍渲染 + 增强 + 旋转
   const out: OcrPageResult[] = []
   let fallbackJpxHandled = false
   for (const r of pages) {
-    if (r.lines.length >= 2) {
+    if (r.lines.length >= 2 || !Number.isInteger(r.page)) {
       out.push(r)
       continue
     }
@@ -445,12 +505,12 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
       let decodedAny = false
       let idx = 0
       for (const stream of streams) {
-        const decoded = await decodeJ2K(stream.data)
+        const decoded = await decodeJ2K(stream.data, page.rotate)
         if (!decoded || decoded.width * decoded.height < 100_000) continue
         idx++
         decodedAny = true
         let canvas = decoded
-        if (decoded.width < 1200) {
+        if (decoded.width !== 1200) {
           canvas = document.createElement('canvas')
           canvas.width = 1200
           canvas.height = Math.round((decoded.height / decoded.width) * 1200)
@@ -480,7 +540,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
 /** 识别单个文件（图片或 PDF），返回逐页结果 */
 export async function ocrFile(file: File, onStatus?: (msg: string) => void): Promise<OcrPageResult[]> {
   statusHook = statusHook ?? onStatus
-  onStatus?.('正在识别文字（PaddleOCR 引擎）…')
+  onStatus?.('正在准备识别文件…')
   if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
     return ocrPdfFile(file)
   }
