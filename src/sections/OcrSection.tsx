@@ -63,7 +63,18 @@ export function OcrSection() {
       }
     }
     if (!ocrModule) throw lastErr
-    const rawPages = await ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg }))
+    let rawPages: Awaited<ReturnType<typeof ocrModule.ocrFile>>
+    let fileTimer = 0
+    try {
+      rawPages = await Promise.race([
+        ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg })),
+        new Promise<never>((_, reject) => {
+          fileTimer = window.setTimeout(() => reject(new Error('文件处理超过 15 分钟，请拆分为较小文件后重试')), 15 * 60_000)
+        }),
+      ])
+    } finally {
+      window.clearTimeout(fileTimer)
+    }
     // JPEG2000 一页可能拆成背景、注意事项、资料页多图；按物理页合并，避免重复计人或漏人
     const pageGroups = new Map<number, typeof rawPages>()
     for (const page of rawPages) {

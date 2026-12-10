@@ -150,13 +150,28 @@ async function loadModelBuffers(): Promise<{ detection: ArrayBuffer; recognition
   throw lastErr
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms)
+    promise.then(
+      (value) => { window.clearTimeout(timer); resolve(value) },
+      (error) => { window.clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
 async function createService(): Promise<PaddleService> {
-  const mod = await import('ppu-paddle-ocr/web')
+  const mod = await withTimeout(import('ppu-paddle-ocr/web'), 60_000, '识别引擎加载超时，请刷新页面后重试')
   const model = await loadModelBuffers()
   statusHook?.('模型下载完成，正在初始化推理引擎（首次约需 1~2 分钟）…')
   const svc = new mod.PaddleOcrService({ model })
-  await svc.initialize()
-  return svc as unknown as PaddleService
+  try {
+    await withTimeout(svc.initialize(), 180_000, '模型初始化超时，请关闭其他占用内存的页面后刷新重试')
+    return svc as unknown as PaddleService
+  } catch (e) {
+    void svc.destroy().catch(() => {})
+    throw e
+  }
 }
 
 function ensureService(): Promise<PaddleService> {
@@ -188,7 +203,14 @@ export function prewarmPaddle() {
 export function paddleRecognize(canvas: HTMLCanvasElement, onStatus?: (msg: string) => void): Promise<PaddleResult> {
   statusHook = statusHook ?? onStatus
   return enqueue(async (svc) => {
-    const res = await svc.recognize(canvas)
+    let res: unknown
+    try {
+      res = await withTimeout(svc.recognize(canvas), 120_000, '单页识别超过 2 分钟，已停止本次任务；请刷新后减少文件页数重试')
+    } catch (e) {
+      servicePromise = null
+      void svc.destroy().catch(() => {})
+      throw e
+    }
     const grouped = res as {
       text: string
       confidence: number

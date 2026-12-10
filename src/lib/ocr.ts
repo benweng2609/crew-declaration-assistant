@@ -32,6 +32,16 @@ export interface OcrPageResult {
 
 let statusHook: ((msg: string) => void) | undefined
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms)
+    promise.then(
+      (value) => { window.clearTimeout(timer); resolve(value) },
+      (error) => { window.clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
 /* ---------- Tesseract 兜底引擎（仅机读区补扫，懒加载） ---------- */
 
 let engWorker: Promise<Worker> | null = null
@@ -40,13 +50,13 @@ let mixedWorker: Promise<Worker> | null = null
 function getWorker(langs: string[], which: 'eng' | 'mixed'): Promise<Worker> {
   const cached = which === 'eng' ? engWorker : mixedWorker
   if (cached) return cached
-  const p = createWorker(langs, 1, {
+  const p = withTimeout(createWorker(langs, 1, {
     logger: (m: { status?: string; progress?: number }) => {
       if (m.status?.includes('loading') || m.status?.includes('downloading')) {
         statusHook?.(`正在加载机读区兜底引擎：${m.status} ${Math.round((m.progress ?? 0) * 100)}%`)
       }
     },
-  }).catch((e) => {
+  }), 90_000, '机读区补扫引擎加载超时').catch((e) => {
     if (which === 'eng') engWorker = null
     else mixedWorker = null
     throw e
@@ -96,7 +106,7 @@ async function ocrMrzZone(canvas: HTMLCanvasElement, langs: string[] = ['eng']):
   const crop = enhanceContrast(cropCanvas(canvas, left, bottom - h + 1, w, h))
   await worker.setParameters({ tessedit_char_whitelist: MRZ_WHITELIST })
   try {
-    const res = await worker.recognize(crop)
+    const res = await withTimeout(worker.recognize(crop), 60_000, '机读区补扫超时')
     return res.data.text
   } finally {
     await worker.setParameters({ tessedit_char_whitelist: '' })
@@ -398,26 +408,19 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   const task = pdfjs.getDocument({ data: buf })
   const pdf = await task.promise
   const maxPages = Math.min(pdf.numPages, 60)
-  // 渲染一页就立刻送识别（识别层内部串行排队），渲染与识别流水线并行
-  const tasks: Promise<OcrPageResult>[] = []
-  let donePages = 0
+  // 逐页渲染并识别，避免一次保留几十张高清画布导致 Edge/Chrome 内存耗尽。
+  const pages: OcrPageResult[] = []
   for (let p = 1; p <= maxPages; p++) {
-    const page = await pdf.getPage(p)
+    const page = await withTimeout(pdf.getPage(p), 30_000, `第 ${p} 页读取超时`)
     const viewport = page.getViewport({ scale: 2 })
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
-    await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise
+    await withTimeout(page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise, 60_000, `第 ${p} 页渲染超时`)
     page.cleanup()
-    tasks.push(
-      ocrPageCanvas(canvas, p).then((r) => {
-        donePages++
-        statusHook?.(`正在识别文字：第 ${donePages}/${maxPages} 页…`)
-        return r
-      }),
-    )
+    pages.push(await ocrPageCanvas(canvas, p))
+    statusHook?.(`正在识别文字：第 ${p}/${maxPages} 页…`)
   }
-  const pages = await Promise.all(tasks)
   // 空页救援：一页多证拼贴、过曝、竖放 MRZ 条、JPEG2000 渲染空白等首页识别为空的页面。
   // 先试 JPEG2000 直接解码（pdf.js 对这类码流渲染空白），失败再 4 倍渲染 + 增强 + 旋转
   const out: OcrPageResult[] = []
