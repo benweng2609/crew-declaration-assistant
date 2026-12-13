@@ -55,8 +55,8 @@ const RULES: Rule[] = [
   {
     key: 'birthDate',
     patterns: [
-      /出生日期[:：\s]*([0-9年月日\-./\s]{6,14})/,
-      /(?:Date of Birth|DOB)[:：\s]*([0-9A-Za-z\-./\s]{6,14})/i,
+      /出生日期[:：\s]*([0-9年月日\-./\s]{6,24})/,
+      /(?:Date of Birth|DOB)[:：\s]*([0-9A-Za-z\-./\s]{6,24})/i,
     ],
     post: asDate,
   },
@@ -90,16 +90,16 @@ const RULES: Rule[] = [
   {
     key: 'issueDate',
     patterns: [
-      /签发日期[:：\s]*([0-9年月日\-./\s]{6,14})/,
-      /(?:Date of Issue|Issued on)[:：\s]*([0-9A-Za-z\-./\s]{6,14})/i,
+      /签发日期[:：\s]*([0-9年月日\-./\s]{6,24})/,
+      /(?:Date of Issue|Issued on)[:：\s]*([0-9A-Za-z\-./\s]{6,24})/i,
     ],
     post: asDate,
   },
   {
     key: 'expiryDate',
     patterns: [
-      /有效期(?:至|限)[:：\s]*([0-9年月日\-./\s]{6,14})/,
-      /(?:Date of Expiry|Valid until|Expiry)[:：\s]*([0-9A-Za-z\-./\s]{6,14})/i,
+      /有效期(?:至|限)[:：\s]*([0-9年月日\-./\s]{6,24})/,
+      /(?:Date of Expiry|Valid until|Expiry)[:：\s]*([0-9A-Za-z\-./\s]{6,24})/i,
     ],
     post: asDate,
   },
