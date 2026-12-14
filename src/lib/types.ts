@@ -48,6 +48,8 @@ export interface CrewMember {
   lowConf?: Partial<Record<FieldKey, boolean>>
   /** 识别失败但为防漏人保留的空白记录，需人工补录 */
   pendingReview?: boolean
+  /** 同一字段的可信候选值（机读区、首扫、补扫），供人工复核切换 */
+  fieldCandidates?: Partial<Record<FieldKey, string[]>>
   /** 备用证件号（如 IMO 名单同时列出护照号与海员证号，另一个进这里用于跨表匹配） */
   altDocNumbers?: string[]
 }

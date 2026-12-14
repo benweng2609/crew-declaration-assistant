@@ -60,6 +60,10 @@ function normalizePinyin(s: string): string {
 }
 
 function samePerson(a: CrewMember, b: CrewMember): boolean {
+  const da = normalizeDocNumber(a.fields.docNumber)
+  const db = normalizeDocNumber(b.fields.docNumber)
+  // 同类证件号码不同必须分开；护照与海员证号码天然不同，可继续按姓名和生日确认是同一人。
+  if (da && db && da !== db && a.fields.docType === b.fields.docType) return false
   // 两人出生日期都有且不同 → 视为重名的两个人，不合并
   const ba = a.fields.birthDate.trim()
   const bb = b.fields.birthDate.trim()
@@ -95,26 +99,38 @@ export function mergeCrew(members: CrewMember[]): { added: number; merged: numbe
     const prev = next[idx]
     const fields = { ...prev.fields }
     const fieldSources = { ...prev.fieldSources }
-    // 主证件升级（如先有适任证书、后识别出海员证）：整组替换证件字段
-    if (docPriority(m.fields.docType) > docPriority(prev.fields.docType)) {
-      for (const k of DOC_FIELDS) {
-        if (m.fields[k]) {
-          fields[k] = m.fields[k]
-          fieldSources[k] = m.fieldSources[k] ?? 'ocr'
-        }
+    const lowConf = { ...prev.lowConf, ...m.lowConf }
+    if (dn && normalizeDocNumber(prev.fields.docNumber) === dn) {
+      for (const k of ['name', 'nameEn', 'birthDate'] as const) {
+        if (prev.fields[k] && m.fields[k] && prev.fields[k] !== m.fields[k]) lowConf[k] = true
       }
     }
-    // 其余字段只补空白（如从证书补职务、从护照补出生地）
+    // 主证件升级必须整组替换：新证件缺有效期就留空待核，不能沿用旧护照的有效期。
+    if (docPriority(m.fields.docType) > docPriority(prev.fields.docType)) {
+      for (const k of DOC_FIELDS) {
+        fields[k] = m.fields[k]
+        if (m.fields[k]) fieldSources[k] = m.fieldSources[k] ?? 'ocr'
+        else delete fieldSources[k]
+        if (!m.fields[k]) delete lowConf[k]
+      }
+    }
+    // 其余字段只补空白；证件号、日期等只能由同类证件互补，避免低优先级护照给海员证补旧日期。
     for (const k of FIELD_KEYS) {
-      if (!fields[k] && m.fields[k]) {
+      if (!fields[k] && m.fields[k] && (!DOC_FIELDS.includes(k) || m.fields.docType === prev.fields.docType)) {
         fields[k] = m.fields[k]
         fieldSources[k] = m.fieldSources[k] ?? 'ocr'
       }
+    }
+    const fieldCandidates = { ...prev.fieldCandidates }
+    for (const k of FIELD_KEYS) {
+      fieldCandidates[k] = [...new Set([...(prev.fieldCandidates?.[k] ?? []), ...(m.fieldCandidates?.[k] ?? [])])]
     }
     next[idx] = {
       ...prev,
       fields,
       fieldSources,
+      fieldCandidates,
+      lowConf,
       source: prev.source ? `${prev.source}；${m.source}` : m.source,
       confidence: calcConfidence(fields),
     }
@@ -190,6 +206,16 @@ export function useUnresolvedPages(): UnresolvedPage[] {
 /* ---------- 识别页缩略图（仅内存，不持久化；页面刷新后丢失） ---------- */
 
 const thumbs = new Map<string, string>()
+export type MemberFieldBox = { x: number; y: number; width: number; height: number; imageWidth: number; imageHeight: number }
+const fieldBoxes = new Map<string, MemberFieldBox>()
+
+export function setMemberFieldBox(id: string, key: string, box: MemberFieldBox) {
+  fieldBoxes.set(`${id}:${key}`, box)
+}
+
+export function getMemberFieldBox(id: string, key: string): MemberFieldBox | undefined {
+  return fieldBoxes.get(`${id}:${key}`)
+}
 
 export function setMemberThumb(id: string, dataUrl: string) {
   thumbs.set(id, dataUrl)

@@ -19,6 +19,7 @@ export interface PaddleResult {
   lines: PaddleLine[]
   /** 全页平均置信度 0~1 */
   confidence: number
+  timing: { queueMs: number; initMs: number; inferenceMs: number }
 }
 
 interface PaddleService {
@@ -202,7 +203,12 @@ export function prewarmPaddle() {
 /** 识别一页（串行排队，避免并发使用 onnx 会话） */
 export function paddleRecognize(canvas: HTMLCanvasElement, onStatus?: (msg: string) => void): Promise<PaddleResult> {
   statusHook = statusHook ?? onStatus
+  const queuedAt = performance.now()
+  const alreadyLoaded = servicePromise !== null
   return enqueue(async (svc) => {
+    const startedAt = performance.now()
+    const initMs = alreadyLoaded ? 0 : startedAt - queuedAt
+    const inferenceStartedAt = performance.now()
     let res: unknown
     try {
       res = await withTimeout(svc.recognize(canvas), 120_000, '单页识别超过 2 分钟，已停止本次任务；请刷新后减少文件页数重试')
@@ -220,6 +226,7 @@ export function paddleRecognize(canvas: HTMLCanvasElement, onStatus?: (msg: stri
       text: grouped.text,
       confidence: grouped.confidence,
       lines: grouped.lines.flat().map((l) => ({ text: l.text, confidence: l.confidence, box: l.box })),
+      timing: { queueMs: startedAt - queuedAt - initMs, initMs, inferenceMs: performance.now() - inferenceStartedAt },
     }
   })
 }
