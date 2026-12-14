@@ -1,13 +1,11 @@
 import { createWorker, type Worker } from 'tesseract.js'
 import './promise-with-resolvers'
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
+import PdfWorker from './pdf-worker?worker'
 import j2kFactory from '@cornerstonejs/codec-openjpeg/decodewasmjs'
 import j2kWasmUrl from '@cornerstonejs/codec-openjpeg/decodewasm?url'
 import { parseMrz } from './mrz'
 import { paddleRecognize, type PaddleLine } from './paddle'
-
-// 使用带兼容补丁的 Worker 包，而不是直接引用 pdf.js 原始 Worker 文件。
-pdfjs.GlobalWorkerOptions.workerPort = new Worker(new URL('./pdf-worker', import.meta.url), { type: 'module' })
 
 /* ---------- 识别架构 ----------
  * 主力引擎：PaddleOCR（PP-OCRv5 mobile，中英混排强、自带方向分类，单页约 2 秒）
@@ -455,7 +453,10 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   const jpxStreams = extractJpxStreams(buf)
   const rawPdf = jpxStreams.length ? new TextDecoder('latin1').decode(buf) : ''
   statusHook?.('正在解析 PDF 文件…')
+  // 每份文件使用独立 Worker：task.destroy() 会终止 Worker，不能复用上一个文件的线程。
+  pdfjs.GlobalWorkerOptions.workerPort = new PdfWorker()
   const task = pdfjs.getDocument({ data: buf })
+  try {
   const pdf = await withTimeout(task.promise, 60_000, 'PDF 打开超过 1 分钟，请重新导出或拆分文件后重试')
   const maxPages = pdf.numPages
   // 逐页渲染并识别，避免一次保留几十张高清画布导致 Edge/Chrome 内存耗尽。
@@ -565,8 +566,11 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
     page.cleanup()
     out.push(await rescueEmptyPage(canvas, r.page, r))
   }
-  await task.destroy()
   return out.sort((a, b) => a.page - b.page)
+  } finally {
+    // 超时和渲染失败也要关闭文档及 Worker，避免残留任务继续占用内存。
+    await task.destroy()
+  }
 }
 
 /** 识别单个文件（图片或 PDF），返回逐页结果 */
