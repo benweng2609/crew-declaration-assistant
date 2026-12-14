@@ -28,6 +28,10 @@ export interface OcrPageResult {
   confidence: number
   /** 页面缩略图 dataURL（结果表格悬停核对原图用） */
   thumb: string
+  /** 原图尺寸，供字段局部裁切 */
+  imageWidth: number
+  imageHeight: number
+  timing: { renderMs?: number; queueMs: number; initMs: number; paddleMs: number; mrzMs: number }
 }
 
 let statusHook: ((msg: string) => void) | undefined
@@ -278,12 +282,13 @@ function makeThumb(canvas: HTMLCanvasElement): string {
   return c.toDataURL('image/jpeg', 0.75)
 }
 
-async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<OcrPageResult> {
+async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number, mrzSource = canvas): Promise<OcrPageResult> {
   // 注意：不做白边裁剪预处理——那是旧 Tesseract 版面分析的变通；
   // PaddleOCR 是神经网络检测器，裁剪会改变检测缩放比，实测反而降低姓名区等难点位置的准确率
   const thumb = makeThumb(canvas)
 
   let paddle = await paddleRecognize(canvas, statusHook)
+  const timing = { ...paddle.timing, paddleMs: paddle.timing.inferenceMs, mrzMs: 0 }
   const travelScore = (r: typeof paddle) =>
     (r.text.match(/\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}/g) ?? []).length * 20 +
     (/[男女性别]/.test(r.text) ? 5 : 0) + (/[A-Z]{2,}[,，]\s*[A-Z-]{2,}/.test(r.text) ? 5 : 0) + r.lines.length / 20
@@ -291,21 +296,22 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
   if (paddle.confidence < 0.82 && /通行证|台胞证|INTENDED\s+FOR\s+I[T4]S\s+HOLDER/i.test(paddle.text) && travelScore(paddle) < 65) {
     statusHook?.('证件较暗，正在增强对比度重扫…')
     const enhanced = await paddleRecognize(enhanceContrast(canvas), statusHook)
+    timing.paddleMs += enhanced.timing.inferenceMs
+    timing.queueMs += enhanced.timing.queueMs
+    timing.initMs += enhanced.timing.initMs
     if (travelScore(enhanced) > travelScore(paddle)) paddle = enhanced
   }
-  // 机读区校验：PaddleOCR 文本校验不过但疑似有机读区 → Tesseract 白名单兜底补扫
+  // 第二引擎只负责机读区；缺出生地、签发日期或机关不再触发无效补扫。
   let text = paddle.text
   let mrzText = paddle.text
   const mrzScore = (m: ReturnType<typeof parseMrz>) =>
     (m ? Object.keys(m.fields).length + (m.checksOk ? 100 : 0) : -1) + (m?.fields.nameEn ? 10 : 0)
   let mrz = parseMrz(paddle.text)
   const foreign = /PASPOR|PASSPORT|REPUBLI[KC]/i.test(paddle.text)
-  // 只有关键视读字段确实缺失才启动第二引擎；机读区校验通过且字段齐全时直接结束。
-  const visual = extractFields(text, paddle.lines)
-  const missingVisual = foreign && (!visual.issueDate || !visual.birthPlace || !visual.issuingAuthority)
-  if ((foreign || looksLikeMrz(paddle.text)) && (!mrz?.checksOk || missingVisual)) {
+  const mrzStartedAt = performance.now()
+  if ((foreign || looksLikeMrz(paddle.text)) && !mrz?.checksOk) {
     try {
-      const zone = await ocrMrzZone(canvas)
+      const zone = await ocrMrzZone(mrzSource)
       const zoneMrz = parseMrz(`${paddle.text}\n${zone}`)
       if (mrzScore(zoneMrz) > mrzScore(mrz)) {
         mrzText = zone
@@ -324,15 +330,15 @@ async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number): Promise<O
   // 换中英混合引擎再扫一次机读区，实测对磨损姓名恢复率更高
   if (mrz?.checksOk && !mrz.fields.nameEn) {
     try {
-      const zone = await ocrMrzZone(canvas, ['chi_sim', 'eng'])
+      const zone = await ocrMrzZone(mrzSource, ['chi_sim', 'eng'])
       const zoneMrz = parseMrz(zone)
       if (mrzScore(zoneMrz) > mrzScore(mrz)) mrzText = zone
     } catch {
       /* 同上 */
     }
   }
-
-  return { page, text, mrzText, lines: paddle.lines, confidence: paddle.confidence, thumb }
+  timing.mrzMs = performance.now() - mrzStartedAt
+  return { page, text, mrzText, lines: paddle.lines, confidence: paddle.confidence, thumb, imageWidth: canvas.width, imageHeight: canvas.height, timing }
 }
 
 /** 空页救援预处理①：直方图 2%~98% 分位线性拉伸，救回严重过曝发白 / 灰暗的扫描页 */
@@ -395,13 +401,18 @@ function rotate90(src: HTMLCanvasElement, clockwise: boolean): HTMLCanvasElement
 async function rescueEmptyPage(canvas: HTMLCanvasElement, page: number, prev: OcrPageResult): Promise<OcrPageResult> {
   statusHook?.(`第 ${page} 页未识别到文字，尝试增强重扫…`)
   let best = prev
+  const timing = { ...prev.timing }
   const enhanced = enhanceContrast(canvas)
   for (const variant of [enhanced, rotate90(enhanced, true), rotate90(enhanced, false)]) {
     const r = await ocrPageCanvas(variant, page)
+    timing.queueMs += r.timing.queueMs
+    timing.initMs += r.timing.initMs
+    timing.paddleMs += r.timing.paddleMs
+    timing.mrzMs += r.timing.mrzMs
     if (r.lines.length > best.lines.length) best = r
     if (best.lines.length >= 6) break // 已经读出像样内容，不再浪费识别时长
   }
-  return best
+  return { ...best, timing }
 }
 
 async function ocrImageFile(file: File): Promise<OcrPageResult[]> {
@@ -430,7 +441,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
   statusHook?.('正在解析 PDF 文件…')
   const task = pdfjs.getDocument({ data: buf })
   const pdf = await withTimeout(task.promise, 60_000, 'PDF 打开超过 1 分钟，请重新导出或拆分文件后重试')
-  const maxPages = Math.min(pdf.numPages, 60)
+  const maxPages = pdf.numPages
   // 逐页渲染并识别，避免一次保留几十张高清画布导致 Edge/Chrome 内存耗尽。
   const pages: OcrPageResult[] = []
   for (let p = 1; p <= maxPages; p++) {
@@ -445,11 +456,13 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
     canvas.height = viewport.height
     statusHook?.(`正在渲染 PDF：第 ${p}/${maxPages} 页…`)
     let rendered = true
+    const renderStartedAt = performance.now()
     try {
       await withTimeout(page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise, 60_000, `第 ${p} 页渲染超时`)
     } catch {
       rendered = false
     }
+    const renderMs = performance.now() - renderStartedAt
     if (!rendered && directStreams.length > 0) {
       statusHook?.(`正在解码 PDF 扫描图：第 ${p}/${maxPages} 页…`)
       let decodedAny = false
@@ -466,7 +479,8 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
           canvas.height = Math.round((decoded.height / decoded.width) * 1200)
           canvas.getContext('2d')!.drawImage(decoded, 0, 0, canvas.width, canvas.height)
         }
-        let result = await ocrPageCanvas(canvas, p + idx / 100)
+        let result = await ocrPageCanvas(canvas, p + idx / 100, decoded)
+        result.timing.renderMs = renderMs
         if (result.lines.length < 2) result = await rescueEmptyPage(canvas, result.page, result)
         pages.push(result)
       }
@@ -478,7 +492,9 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
     }
     if (rendered) {
       page.cleanup()
-      pages.push(await ocrPageCanvas(canvas, p))
+      const result = await ocrPageCanvas(canvas, p)
+      result.timing.renderMs = renderMs
+      pages.push(result)
       statusHook?.(`正在识别文字：第 ${p}/${maxPages} 页…`)
       continue
     }
@@ -516,7 +532,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
           canvas.height = Math.round((decoded.height / decoded.width) * 1200)
           canvas.getContext('2d')!.drawImage(decoded, 0, 0, canvas.width, canvas.height)
         }
-        let pr = await ocrPageCanvas(canvas, r.page + idx / 100)
+        let pr = await ocrPageCanvas(canvas, r.page + idx / 100, decoded)
         if (pr.lines.length < 2) pr = await rescueEmptyPage(canvas, pr.page, pr)
         out.push(pr)
       }
@@ -539,7 +555,7 @@ async function ocrPdfFile(file: File): Promise<OcrPageResult[]> {
 
 /** 识别单个文件（图片或 PDF），返回逐页结果 */
 export async function ocrFile(file: File, onStatus?: (msg: string) => void): Promise<OcrPageResult[]> {
-  statusHook = statusHook ?? onStatus
+  statusHook = onStatus
   onStatus?.('正在准备识别文件…')
   if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
     return ocrPdfFile(file)
