@@ -22,7 +22,8 @@ const asDate = (v: string): string => {
   if (!m) return ''
   const mo = Number(m[2])
   const d = Number(m[3])
-  return mo >= 1 && mo <= 12 && d >= 1 && d <= 31 ? n : ''
+  const date = new Date(Number(m[1]), mo - 1, d)
+  return date.getFullYear() === Number(m[1]) && date.getMonth() === mo - 1 && date.getDate() === d ? n : ''
 }
 
 const RULES: Rule[] = [
@@ -74,8 +75,8 @@ const RULES: Rule[] = [
   {
     key: 'docNumber',
     patterns: [
-      /(?:证件号码|证件号|护照号码|护照号|海员证号码|海员证号|证书编号|证书号码|号码)[:：\s]*([A-Z0-9]{5,18})/i,
-      /(?:Passport No|Document No|Book No|No\.)[:：\s]*([A-Z0-9]{5,18})/i,
+      /(?:证件号码|证件号|护照号码|护照号|海员证号码|海员证号|证书编号|证书号码|号码)[:：\s]*([A-Z0-9][A-Z0-9-]{4,17})/i,
+      /(?:Passport No|Document No|Book No|No\.)[:：\s]*([A-Z0-9][A-Z0-9-]{4,17})/i,
     ],
     // 证件号必然含数字；纯字母（如 OCR 把花纹读成 DAAMOMSON）是噪声，拒绝以让兜底规则接管
     post: (v) => (/\d/.test(v) ? v.toUpperCase() : ''),
