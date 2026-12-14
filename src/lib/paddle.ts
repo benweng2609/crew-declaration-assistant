@@ -196,7 +196,9 @@ async function createService(): Promise<PaddleService> {
     session: lowMemory
       ? { executionProviders: ['wasm'], enableCpuMemArena: false, enableMemPattern: false, executionMode: 'sequential', intraOpNumThreads: 1, interOpNumThreads: 1 }
       : undefined,
-    recognition: lowMemory ? { charactersDictionary: [], recBatchSize: 1, mainThreadYieldMs: 20 } : undefined,
+    // 每批 2 行即可控制峰值内存；逐行识别会增加约三分之一推理开销。
+    // 保留 10ms 让出主线程，避免 WASM 推理期间页面无法绘制进度。
+    recognition: lowMemory ? { charactersDictionary: [], recBatchSize: 2, mainThreadYieldMs: 10 } : undefined,
   })
   try {
     await withTimeout(svc.initialize(), 180_000, '模型初始化超时，请关闭其他占用内存的页面后刷新重试')

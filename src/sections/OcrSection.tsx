@@ -54,19 +54,28 @@ export function OcrSection() {
   }
 
   const recognizeOne = async (item: QueueItem): Promise<{ members: CrewMember[]; unresolved: UnresolvedPage[]; timingText: string }> => {
-    // 懒加载识别引擎：github.io 国内访问不稳定，失败时递增间隔重试 4 次
+    // 原生 import() 遇到网络请求悬置时可能永远不 reject，必须主动限时，
+    // 否则界面会只显示「识别中」，连 PDF 读取和模型下载阶段都进不去。
     let ocrModule: typeof import('@/lib/ocr') | null = null
     let lastErr: unknown
-    for (let attempt = 0; attempt < 4 && !ocrModule; attempt++) {
+    for (let attempt = 0; attempt < 3 && !ocrModule; attempt++) {
+      patchQueue(item.id, { message: attempt === 0 ? '正在加载识别组件…' : `识别组件加载超时，正在重试（第 ${attempt + 1}/3 次）…` })
+      let importTimer = 0
       try {
-        ocrModule = await import('@/lib/ocr')
+        ocrModule = await Promise.race([
+          import('@/lib/ocr'),
+          new Promise<never>((_, reject) => {
+            importTimer = window.setTimeout(() => reject(new Error('识别组件加载超时，请刷新页面后重试')), 20_000)
+          }),
+        ])
       } catch (e) {
         lastErr = e
-        patchQueue(item.id, { message: `识别引擎加载中（第 ${attempt + 1} 次重试）…` })
         await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
+      } finally {
+        window.clearTimeout(importTimer)
       }
     }
-    if (!ocrModule) throw lastErr
+    if (!ocrModule) throw new Error('识别组件加载失败，请刷新页面并确认网络可访问 GitHub 后再试', { cause: lastErr })
     let rawPages: Awaited<ReturnType<typeof ocrModule.ocrFile>>
     let fileTimer = 0
     try {
