@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { GripHorizontal, Maximize, RotateCcw, RotateCw, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -6,7 +6,7 @@ import { cn } from '@/lib/utils'
  * 悬浮原图核对窗（非模态）：不遮挡名单，可拖到屏幕任意位置与表格并排对照，后方页面照常滚动编辑。
  * 标题栏拖拽移动 · 右下角拉伸改大小 · 滚轮/按钮缩放 · 图片区拖拽平移 · 90° 旋转（侧躺扫描件转正）· ESC 关闭
  */
-export function ImageViewer({ src, caption, onClose }: { src: string; caption?: string; onClose: () => void }) {
+export function ImageViewer({ src, caption, onClose, children }: { src: string; caption?: string; onClose: () => void; children?: ReactNode }) {
   const [scale, setScale] = useState(1)
   const [rotation, setRotation] = useState(0)
   const [pos, setPos] = useState({ x: 0, y: 0 })
@@ -129,6 +129,7 @@ export function ImageViewer({ src, caption, onClose }: { src: string; caption?: 
           style={{ transform: `translate(${pos.x}px, ${pos.y}px) rotate(${rotation}deg) scale(${scale})` }}
         />
       </div>
+      {children && <div className="max-h-52 overflow-y-auto border-t bg-card p-3">{children}</div>}
     </div>
   )
 }
