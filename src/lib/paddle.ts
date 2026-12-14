@@ -32,6 +32,31 @@ let servicePromise: Promise<PaddleService> | null = null
 let queue: Promise<unknown> = Promise.resolve()
 let statusHook: ((msg: string) => void) | undefined
 
+/** 小内存或少核设备默认使用 WASM，避免 WebGPU 与系统内存叠加占用。 */
+export function isLowMemoryMode(): boolean {
+  try {
+    const saved = localStorage.getItem('crew-low-memory')
+    if (saved !== null) return saved === '1'
+  } catch {
+    /* 隐私模式下使用自动检测 */
+  }
+  const nav = navigator as Navigator & { deviceMemory?: number }
+  return (nav.deviceMemory !== undefined && nav.deviceMemory <= 4) || (nav.hardwareConcurrency > 0 && nav.hardwareConcurrency <= 4)
+}
+
+export function setLowMemoryMode(enabled: boolean) {
+  if (enabled === isLowMemoryMode()) return
+  try {
+    localStorage.setItem('crew-low-memory', enabled ? '1' : '0')
+  } catch {
+    /* 当前页面仍然生效 */
+  }
+  if (servicePromise) {
+    void servicePromise.then((svc) => svc.destroy()).catch(() => {})
+    servicePromise = null
+  }
+}
+
 /** 模型源：官方仓库托管在 HuggingFace（国内不通），hf-mirror 为首选镜像 */
 const MODEL_BASES = [
   'https://hf-mirror.com/snowfluke/ppu-paddle-ocr-models/resolve/main',
@@ -164,8 +189,15 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
 async function createService(): Promise<PaddleService> {
   const mod = await withTimeout(import('ppu-paddle-ocr/web'), 60_000, '识别引擎加载超时，请刷新页面后重试')
   const model = await loadModelBuffers()
-  statusHook?.('模型下载完成，正在初始化推理引擎（首次约需 1~2 分钟）…')
-  const svc = new mod.PaddleOcrService({ model })
+  const lowMemory = isLowMemoryMode()
+  statusHook?.(lowMemory ? '低内存模式：正在初始化 WASM 推理引擎…' : '模型下载完成，正在初始化推理引擎（首次约需 1~2 分钟）…')
+  const svc = new mod.PaddleOcrService({
+    model,
+    session: lowMemory
+      ? { executionProviders: ['wasm'], enableCpuMemArena: false, enableMemPattern: false, executionMode: 'sequential', intraOpNumThreads: 1, interOpNumThreads: 1 }
+      : undefined,
+    recognition: lowMemory ? { charactersDictionary: [], recBatchSize: 1, mainThreadYieldMs: 20 } : undefined,
+  })
   try {
     await withTimeout(svc.initialize(), 180_000, '模型初始化超时，请关闭其他占用内存的页面后刷新重试')
     return svc as unknown as PaddleService

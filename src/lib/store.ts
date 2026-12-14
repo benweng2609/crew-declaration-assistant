@@ -134,6 +134,19 @@ export function mergeCrew(members: CrewMember[]): { added: number; merged: numbe
       source: prev.source ? `${prev.source}；${m.source}` : m.source,
       confidence: calcConfidence(fields),
     }
+    // 只有原记录没有图片时才继承新记录的整组媒体；不能把另一本证件的坐标套到当前图片上。
+    if (!thumbs.has(prev.id)) {
+      const thumb = thumbs.get(m.id)
+      if (thumb) {
+        thumbs.set(prev.id, thumb)
+        for (const k of FIELD_KEYS) {
+          const box = fieldBoxes.get(`${m.id}:${k}`)
+          if (box) fieldBoxes.set(`${prev.id}:${k}`, box)
+        }
+      }
+    }
+    thumbs.delete(m.id)
+    for (const k of FIELD_KEYS) fieldBoxes.delete(`${m.id}:${k}`)
   }
   crew = next
   emit()

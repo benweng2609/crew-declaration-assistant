@@ -271,6 +271,10 @@ async function decodeJ2K(data: Uint8Array, rotation = 0): Promise<HTMLCanvasElem
 
 /* ---------- 页面处理 ---------- */
 
+function releaseCanvas(canvas: HTMLCanvasElement) {
+  canvas.width = canvas.height = 1
+}
+
 /** 生成页面预览图（宽 1440px JPEG：悬停预览由浏览器缩小展示，点击放大后可逐字核对；仅存内存不持久化） */
 function makeThumb(canvas: HTMLCanvasElement): string {
   const w = Math.min(1440, canvas.width)
@@ -279,7 +283,9 @@ function makeThumb(canvas: HTMLCanvasElement): string {
   c.width = w
   c.height = h
   c.getContext('2d')!.drawImage(canvas, 0, 0, w, h)
-  return c.toDataURL('image/jpeg', 0.75)
+  const thumb = c.toDataURL('image/jpeg', 0.75)
+  releaseCanvas(c)
+  return thumb
 }
 
 async function ocrPageCanvas(canvas: HTMLCanvasElement, page: number, mrzSource = canvas): Promise<OcrPageResult> {
@@ -403,14 +409,24 @@ async function rescueEmptyPage(canvas: HTMLCanvasElement, page: number, prev: Oc
   let best = prev
   const timing = { ...prev.timing }
   const enhanced = enhanceContrast(canvas)
-  for (const variant of [enhanced, rotate90(enhanced, true), rotate90(enhanced, false)]) {
-    const r = await ocrPageCanvas(variant, page)
-    timing.queueMs += r.timing.queueMs
-    timing.initMs += r.timing.initMs
-    timing.paddleMs += r.timing.paddleMs
-    timing.mrzMs += r.timing.mrzMs
-    if (r.lines.length > best.lines.length) best = r
-    if (best.lines.length >= 6) break // 已经读出像样内容，不再浪费识别时长
+  try {
+    // 旋转图按需创建，成功即停止；不要预先生成三张高清画布。
+    for (const makeVariant of [() => enhanced, () => rotate90(enhanced, true), () => rotate90(enhanced, false)]) {
+      const variant = makeVariant()
+      try {
+        const r = await ocrPageCanvas(variant, page)
+        timing.queueMs += r.timing.queueMs
+        timing.initMs += r.timing.initMs
+        timing.paddleMs += r.timing.paddleMs
+        timing.mrzMs += r.timing.mrzMs
+        if (r.lines.length > best.lines.length) best = r
+        if (best.lines.length >= 6) break // 已经读出像样内容，不再浪费识别时长
+      } finally {
+        if (variant !== enhanced) releaseCanvas(variant)
+      }
+    }
+  } finally {
+    releaseCanvas(enhanced)
   }
   return { ...best, timing }
 }

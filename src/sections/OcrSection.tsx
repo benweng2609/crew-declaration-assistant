@@ -7,6 +7,7 @@ import { StatusChip } from '@/components/StatusChip'
 import { ImageViewer } from '@/components/ImageViewer'
 import { Button } from '@/components/ui/button'
 import { parseMrz } from '@/lib/mrz'
+import { isLowMemoryMode, setLowMemoryMode } from '@/lib/paddle'
 import { extractFields } from '@/lib/extract'
 import {
   addCrew,
@@ -22,7 +23,7 @@ import {
   useUnresolvedPages,
   type UnresolvedPage,
 } from '@/lib/store'
-import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, type CrewMember, type FieldKey } from '@/lib/types'
+import { createCrewMember, emptyFields, calcConfidence, FIELD_KEYS, FIELD_LABELS, normalizeDate, type CrewMember, type FieldKey } from '@/lib/types'
 import { exportWorkbook } from '@/lib/excel'
 import { cn } from '@/lib/utils'
 
@@ -39,6 +40,7 @@ export function OcrSection() {
   const unresolvedPages = useUnresolvedPages()
   const [queue, setQueue] = useState<QueueItem[]>([])
   const [viewer, setViewer] = useState<{ src: string; caption: string } | null>(null)
+  const [lowMemory, setLowMemory] = useState(isLowMemoryMode)
   const processingRef = useRef(false)
   const waitingFilesRef = useRef<QueueItem[]>([])
 
@@ -207,7 +209,19 @@ export function OcrSection() {
         for (const k of FIELD_KEYS) {
           const v = norm(fields[k])
           if (!v) continue
-          const hit = page.lines.find((l) => l.box && (norm(l.text).includes(v) || v.includes(norm(l.text))))
+          const isDate = k === 'birthDate' || k === 'issueDate' || k === 'expiryDate'
+          const hits = page.lines.flatMap((l) => {
+            if (!l.box) return []
+            const nl = norm(l.text)
+            // 短行、杂点和单个数字不能反向匹配字段，否则照片会被当成日期框。
+            const exactDate = isDate && normalizeDate(l.text) === fields[k]
+            const exact = nl === v
+            const containsField = nl.length > v.length && nl.includes(v)
+            const partial = !isDate && nl.length >= Math.max(3, Math.ceil(v.length * 0.7)) && v.includes(nl)
+            if (!exactDate && !exact && !containsField && !partial) return []
+            return [{ line: l, score: exactDate || exact ? 3 : containsField ? 2 : 1 }]
+          })
+          const hit = hits.sort((a, b) => b.score - a.score || b.line.text.length - a.line.text.length)[0]?.line
           if (hit?.box) setMemberFieldBox(member.id, k, { ...hit.box, imageWidth: page.imageWidth, imageHeight: page.imageHeight })
         }
       }
@@ -251,42 +265,40 @@ export function OcrSection() {
     let items = newItems
     while (items.length > 0) {
       totalFiles += items.length
-      // OCR 引擎内部串行；处理中追加的文件进入持续消费队列，不会停在等待状态。
-      await Promise.all(
-        items.map(async (item) => {
-          patchQueue(item.id, { status: 'processing', message: '识别中…' })
-          try {
-            const { members, unresolved, timingText } = await recognizeOne(item)
-            const recognized = members.filter((m) => !m.pendingReview).length
-            addUnresolvedPages(unresolved)
-            totalUnresolved += unresolved.length
-            if (members.length > 0) {
-              const { added, merged } = mergeCrew(members)
-              const addedRecognized = Math.max(0, added - unresolved.length)
-              totalAdded += addedRecognized
-              totalMerged += merged
-              const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
-              patchQueue(item.id, {
-                status: 'done',
-                message: `识出 ${recognized} 名船员 · 新增 ${addedRecognized} 人${merged > 0 ? ` · 合并 ${merged} 份证件` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页已保留待补录` : ''} · 总耗时 ${elapsed(item.startedAt)}（${timingText}）`,
-              })
-            } else {
-              totalFailed++
-              patchQueue(item.id, {
-                status: 'error',
-                message: `未提取到有效信息，请检查文件内容 · 耗时 ${elapsed(item.startedAt)}`,
-              })
-            }
-          } catch (e) {
+      // 每次只渲染一个文件；否则多个 PDF 会在等待 OCR 时同时驻留高清画布。
+      for (const item of items) {
+        patchQueue(item.id, { status: 'processing', message: '识别中…' })
+        try {
+          const { members, unresolved, timingText } = await recognizeOne(item)
+          const recognized = members.filter((m) => !m.pendingReview).length
+          addUnresolvedPages(unresolved)
+          totalUnresolved += unresolved.length
+          if (members.length > 0) {
+            const { added, merged } = mergeCrew(members)
+            const addedRecognized = Math.max(0, added - unresolved.length)
+            totalAdded += addedRecognized
+            totalMerged += merged
+            const fastPages = members.filter((m) => m.fieldSources.docNumber === 'mrz').length
+            patchQueue(item.id, {
+              status: 'done',
+              message: `识出 ${recognized} 名船员 · 新增 ${addedRecognized} 人${merged > 0 ? ` · 合并 ${merged} 份证件` : ''}${fastPages > 0 ? ` · ${fastPages} 人机读区校验通过` : ''}${unresolved.length > 0 ? ` · ${unresolved.length} 页已保留待补录` : ''} · 总耗时 ${elapsed(item.startedAt)}（${timingText}）`,
+            })
+          } else {
             totalFailed++
-            const raw = e instanceof Error ? e.message : ''
             patchQueue(item.id, {
               status: 'error',
-              message: /dynamically imported|fetch/i.test(raw) ? '识别引擎加载失败，请刷新页面后重试' : raw || '识别失败',
+              message: `未提取到有效信息，请检查文件内容 · 耗时 ${elapsed(item.startedAt)}`,
             })
           }
-        }),
-      )
+        } catch (e) {
+          totalFailed++
+          const raw = e instanceof Error ? e.message : ''
+          patchQueue(item.id, {
+            status: 'error',
+            message: /dynamically imported|fetch/i.test(raw) ? '识别引擎加载失败，请刷新页面后重试' : raw || '识别失败',
+          })
+        }
+      }
       items = waitingFilesRef.current.splice(0)
     }
     processingRef.current = false
@@ -361,6 +373,24 @@ export function OcrSection() {
         title="点击选择或拖入证件图片 / PDF，支持整批多选"
         hint="同一船员的多个证件自动按人合并 · 建议图片清晰、四角完整 · 首次使用需下载识别模型（约 22MB）"
       />
+
+      <label className={cn('flex w-fit items-start gap-2 text-sm', busy ? 'cursor-not-allowed opacity-60' : 'cursor-pointer')}>
+        <input
+          type="checkbox"
+          className="mt-0.5 h-4 w-4 accent-primary"
+          checked={lowMemory}
+          disabled={busy}
+          onChange={(e) => {
+            setLowMemoryMode(e.target.checked)
+            setLowMemory(e.target.checked)
+            toast.info(e.target.checked ? '已启用低内存模式：使用 WASM，逐文件处理' : '已恢复自动硬件加速')
+          }}
+        />
+        <span>
+          <span className="font-medium">低内存模式</span>
+          <span className="ml-2 text-xs text-muted-foreground">核显、小内存电脑推荐；自动检测可在此处调整，识别中不可切换</span>
+        </span>
+      </label>
 
       {queue.length > 0 && (
         <div className="space-y-2">

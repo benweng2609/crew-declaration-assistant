@@ -34,12 +34,13 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
         await image.decode()
         const sx = image.naturalWidth / box.imageWidth
         const sy = image.naturalHeight / box.imageHeight
-        const padX = box.width * 0.35
-        const padY = box.height * 1.2
-        const x = Math.max(0, (box.x - padX) * sx)
-        const y = Math.max(0, (box.y - padY) * sy)
-        const w = Math.min(image.naturalWidth - x, (box.width + padX * 2) * sx)
-        const h = Math.min(image.naturalHeight - y, (box.height + padY * 2) * sy)
+        // 保留字段标签和左右上下文，避免只截到几位数字，无法确认栏位。
+        const cropW = Math.max(box.width * 2.4, 320)
+        const cropH = Math.max(box.height * 5, 140)
+        const x = Math.max(0, (box.x + box.width / 2 - cropW / 2) * sx)
+        const y = Math.max(0, (box.y + box.height / 2 - cropH / 2) * sy)
+        const w = Math.min(image.naturalWidth - x, cropW * sx)
+        const h = Math.min(image.naturalHeight - y, cropH * sy)
         const canvas = document.createElement('canvas')
         canvas.width = Math.max(1, Math.round(w * 2))
         canvas.height = Math.max(1, Math.round(h * 2))
@@ -86,7 +87,7 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
           <span className="text-[11px] text-muted-foreground">点击黄底或缺失字段核对局部原图，确认后自动跳到下一项</span>
         </div>
       )}
-      <table className="w-full min-w-[1080px] border-collapse text-sm">
+      <table className="w-full min-w-[1240px] border-collapse text-sm">
         <thead>
           <tr className="border-b bg-muted/60">
             <th className="micro-label sticky left-0 z-10 bg-muted/95 px-3 py-2.5 text-left font-medium">#</th>
@@ -126,7 +127,8 @@ export function CrewTable({ crew, editable = true }: { crew: CrewMember[]; edita
                             onClick={() => { if (needsReview && getMemberThumb(m.id)) void openReview(m, k) }}
                             title={needsReview ? '点击打开对应原图核对' : undefined}
                             className={cn(
-                              'data-cell w-full min-w-[72px] rounded-md border border-transparent bg-transparent px-1.5 py-1 transition-colors',
+                              'data-cell w-full min-w-[72px] rounded-md border border-transparent bg-transparent px-1.5 py-1 tabular-nums transition-colors',
+                              (k === 'birthDate' || k === 'issueDate' || k === 'expiryDate') && 'min-w-[108px]',
                               'hover:border-input focus:border-primary focus:bg-background focus:outline-none',
                               needsReview && 'cursor-pointer',
                               !m.fields[k] && KEY_FIELDS.includes(k) && 'border-dashed border-warning',
