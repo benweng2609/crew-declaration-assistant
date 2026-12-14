@@ -22,15 +22,6 @@ export default function App() {
   // 注册全局导航，供其他模块（如生成页 → 比对页）跳转
   useEffect(() => registerNav(setSection), [])
 
-  // 只预取程序文件，不提前初始化模型：模型预热与 PDF 首页渲染竞争 CPU，
-  // 在部分电脑上会导致渲染长时间无响应；上传后按阶段串行加载更稳定。
-  useEffect(() => {
-    const warm = () => import('@/lib/ocr').catch(() => {})
-    const w = window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }
-    if (w.requestIdleCallback) w.requestIdleCallback(warm, { timeout: 3000 })
-    else setTimeout(warm, 1500)
-  }, [])
-
   return (
     <div className="flex min-h-dvh">
       {/* 侧边栏 */}

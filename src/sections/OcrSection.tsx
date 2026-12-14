@@ -7,6 +7,7 @@ import { StatusChip } from '@/components/StatusChip'
 import { ImageViewer } from '@/components/ImageViewer'
 import { Button } from '@/components/ui/button'
 import { parseMrz } from '@/lib/mrz'
+import { ocrFile } from '@/lib/ocr'
 import { isLowMemoryMode, setLowMemoryMode } from '@/lib/paddle'
 import { extractFields } from '@/lib/extract'
 import {
@@ -54,33 +55,12 @@ export function OcrSection() {
   }
 
   const recognizeOne = async (item: QueueItem): Promise<{ members: CrewMember[]; unresolved: UnresolvedPage[]; timingText: string }> => {
-    // 原生 import() 遇到网络请求悬置时可能永远不 reject，必须主动限时，
-    // 否则界面会只显示「识别中」，连 PDF 读取和模型下载阶段都进不去。
-    let ocrModule: typeof import('@/lib/ocr') | null = null
-    let lastErr: unknown
-    for (let attempt = 0; attempt < 3 && !ocrModule; attempt++) {
-      patchQueue(item.id, { message: attempt === 0 ? '正在加载识别组件…' : `识别组件加载超时，正在重试（第 ${attempt + 1}/3 次）…` })
-      let importTimer = 0
-      try {
-        ocrModule = await Promise.race([
-          import('@/lib/ocr'),
-          new Promise<never>((_, reject) => {
-            importTimer = window.setTimeout(() => reject(new Error('识别组件加载超时，请刷新页面后重试')), 20_000)
-          }),
-        ])
-      } catch (e) {
-        lastErr = e
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
-      } finally {
-        window.clearTimeout(importTimer)
-      }
-    }
-    if (!ocrModule) throw new Error('识别组件加载失败，请刷新页面并确认网络可访问 GitHub 后再试', { cause: lastErr })
-    let rawPages: Awaited<ReturnType<typeof ocrModule.ocrFile>>
+    // OCR 随主程序一起加载，避免 GitHub Pages 上独立组件请求失败或悬置。
+    let rawPages: Awaited<ReturnType<typeof ocrFile>>
     let fileTimer = 0
     try {
       rawPages = await Promise.race([
-        ocrModule.ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg })),
+        ocrFile(item.file, (msg) => patchQueue(item.id, { message: msg })),
         new Promise<never>((_, reject) => {
           fileTimer = window.setTimeout(() => reject(new Error('文件处理超过 15 分钟，请拆分为较小文件后重试')), 15 * 60_000)
         }),
@@ -514,7 +494,7 @@ export function OcrSection() {
           <div className="flex flex-wrap items-center gap-2">
             <p className="micro-label mr-auto">识别结果 · 可直接点击单元格修正</p>
             <Button variant="outline" size="sm" onClick={() => addCrew([createCrewMember({ source: '手工添加' })])}>
-              <Plus className="mr-1 h-3.5 w-3.5" /> 添加一行
+              <Plus className="mr-0.5 h-3.5 w-3.5" /> 添加一行
             </Button>
             <Button
               variant="outline"
@@ -525,15 +505,15 @@ export function OcrSection() {
                 toast.info('名单已清空')
               }}
             >
-              <Trash2 className="mr-1 h-3.5 w-3.5" /> 清空
+              <Trash2 className="mr-0.5 h-3.5 w-3.5" /> 清空
             </Button>
             <Button size="sm" onClick={exportRecognition} disabled={busy}>
-              <Download className="mr-1 h-3.5 w-3.5" /> 导出识别清单 Excel
+              <Download className="mr-0.5 h-3.5 w-3.5" /> 导出识别清单 Excel
             </Button>
           </div>
           <CrewTable crew={crew} editable />
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <ShieldCheck className="h-3.5 w-3.5 text-success" />
+            <ShieldCheck className="mr-0.5 h-3.5 w-3.5 shrink-0 text-success" />
             全部识别与解析均在本地浏览器完成，证件图片不会上传到任何服务器。
             <RotateCcw className="ml-2 h-3 w-3" />
             识别结果请逐条核对后再用于申报。
